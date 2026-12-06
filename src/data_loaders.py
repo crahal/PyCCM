@@ -5,6 +5,10 @@ import yaml
 import pyreadr
 import pandas as pd
 import numpy as np
+from config_paths import validate_config_paths
+from config_validation import ConfigError, read_config_yaml, validate_config_structure
+from projection_config import default_abridged_age_bins, validate_projection_config
+from scenario_config import validate_scenario_config
 
 
 def _get_base_dir():
@@ -29,11 +33,13 @@ def return_default_config():
             "print_target_csv": True,
             "mortality_improvements_debug": False,  # optional printing
         },
+        "maintenance": {"clean_run": False},
+        "parallel": {"processes": 1},
         "projections": {
-            "start_year": 2018, "end_year": 2070, "step_years": 5,
+            "start_year": 2018, "end_year": 2070, "step_years": 1,
             "death_choices": ["EEVV", "censo_2018", "midpoint"],
             "last_observed_year_by_death": {"EEVV": 2023, "censo_2018": 2018, "midpoint": 2018},
-            "period_years": 5, "flows_latest_year": 2021,
+            "period_years": 1, "flows_latest_year": 2021,
         },
         "fertility": {
             "default_tfr_target": 1.5, "convergence_years": 50,
@@ -41,8 +47,8 @@ def return_default_config():
         },
         "midpoints": {"default_eevv_weight": 0.5},
         "age_bins": {
-            "expected_bins": ["0-4","5-9","10-14","15-19","20-24","25-29","30-34","35-39","40-44","45-49","50-54","55-59","60-64","65-69","70-74","75-79","80+"],
-            "order":         ["0-4","5-9","10-14","15-19","20-24","25-29","30-34","35-39","40-44","45-49","50-54","55-59","60-64","65-69","70-74","75-79","80+"],
+            "expected_bins": default_abridged_age_bins(),
+            "order": default_abridged_age_bins(),
         },
         "mortality": {
             "use_ma": True, "ma_window": 5,
@@ -85,80 +91,68 @@ def _deep_merge(dst, src):
 
 
 def _validate_config(cfg: dict) -> None:
-    """
-    Sanity-check key config values; warn on implausible, error on impossible.
-    """
-    # Fertility
-    fert = cfg.get("fertility", {})
-    tfr = fert.get("default_tfr_target", None)
-    if tfr is not None:
-        if tfr <= 0:
-            raise ValueError("fertility.default_tfr_target must be > 0.")
-        if tfr < 0.5 or tfr > 5.0:
-            warnings.warn(f"fertility.default_tfr_target={tfr} looks implausible; check input.")
-    conv_years_f = fert.get("convergence_years", None)
-    if conv_years_f is not None and conv_years_f <= 0:
-        raise ValueError("fertility.convergence_years must be > 0.")
-    cfrac = (fert.get("smoother", {}) or {}).get("converge_frac", None)
-    if cfrac is not None and not (0 < cfrac < 1):
-        raise ValueError("fertility.smoother.converge_frac must be in (0,1).")
-    mid_frac = ((fert.get("smoother", {}) or {}).get("logistic", {}) or {}).get("mid_frac", None)
-    if mid_frac is not None and not (0 < mid_frac < 1):
-        warnings.warn(f"fertility.smoother.logistic.mid_frac={mid_frac} should be in (0,1); check input.")
+    """Check demographic parameters, keeping advisories for unusual but feasible values."""
+    for section in ("fertility", "mortality"):
+        options = cfg[section]
+        if options["convergence_years"] < 1:
+            raise ValueError(f"{section}.convergence_years must be at least 1")
+        smoother = options["smoother"]
+        if smoother["kind"] not in ("exp", "logistic"):
+            raise ValueError(f"{section}.smoother.kind must be 'exp' or 'logistic'")
+        if not 0 < smoother["converge_frac"] < 1:
+            raise ValueError(f"{section}.smoother.converge_frac must be between 0 and 1 (exclusive)")
+        logistic = smoother["logistic"]
+        if not 0 < logistic["mid_frac"] < 1:
+            raise ValueError(f"{section}.smoother.logistic.mid_frac must be between 0 and 1 (exclusive)")
+        if logistic["steepness"] is not None and logistic["steepness"] <= 0:
+            raise ValueError(f"{section}.smoother.logistic.steepness must be positive or null")
 
-    # Mortality
-    mort = cfg.get("mortality", {})
-    imp = mort.get("improvement_total", None)
-    if imp is not None:
-        if not (0 <= imp < 1):
-            raise ValueError("mortality.improvement_total must be in [0,1).")
-        if imp > 0.6:
-            warnings.warn(f"mortality.improvement_total={imp} is unusually high; verify intent.")
-    conv_years_m = mort.get("convergence_years", None)
-    if conv_years_m is not None and conv_years_m <= 0:
-        raise ValueError("mortality.convergence_years must be > 0.")
-    ma_win = mort.get("ma_window", None)
-    if ma_win is not None and ma_win < 1:
-        raise ValueError("mortality.ma_window must be >= 1.")
-    cfrac_m = (mort.get("smoother", {}) or {}).get("converge_frac", None)
-    if cfrac_m is not None and not (0 < cfrac_m < 1):
-        raise ValueError("mortality.smoother.converge_frac must be in (0,1).")
-    mid_frac_m = ((mort.get("smoother", {}) or {}).get("logistic", {}) or {}).get("mid_frac", None)
-    if mid_frac_m is not None and not (0 < mid_frac_m < 1):
-        warnings.warn(f"mortality.smoother.logistic.mid_frac={mid_frac_m} should be in (0,1); check input.")
+    tfr = cfg["fertility"]["default_tfr_target"]
+    if tfr <= 0:
+        raise ValueError("fertility.default_tfr_target must be > 0")
+    if not 0.5 <= tfr <= 5.0:
+        warnings.warn(f"fertility.default_tfr_target={tfr} looks implausible; check input.")
 
-    # Midpoints
-    mid = cfg.get("midpoints", {})
-    w = mid.get("default_eevv_weight", None)
-    if w is not None:
-        if not (0 <= w <= 1):
-            raise ValueError("midpoints.default_eevv_weight must be between 0 and 1.")
-        if w < 0.1 or w > 0.9:
-            warnings.warn(f"midpoints.default_eevv_weight={w} is extreme; confirm the blend.")
+    improvement = cfg["mortality"]["improvement_total"]
+    if not 0 <= improvement < 1:
+        raise ValueError("mortality.improvement_total must be in [0, 1)")
+    if improvement > 0.6:
+        warnings.warn(f"mortality.improvement_total={improvement} is unusually high; verify intent.")
+    if cfg["mortality"]["ma_window"] < 1:
+        raise ValueError("mortality.ma_window must be at least 1")
 
-def _load_config(ROOT_DIR: str, path: str):
-    """
-    Load YAML config if present; otherwise use defaults for both config and paths.
-    Returns (cfg, PATHS)
-    """
+    weight = cfg["midpoints"]["default_eevv_weight"]
+    if not 0 <= weight <= 1:
+        raise ValueError("midpoints.default_eevv_weight must be between 0 and 1 (inclusive)")
+    if not 0.1 <= weight <= 0.9:
+        warnings.warn(f"midpoints.default_eevv_weight={weight} is extreme; confirm the blend.")
+
+
+def _load_config(ROOT_DIR: str, path: str, *, run_mode=None):
+    """Read and validate the effective run configuration before touching outputs."""
     cfg = return_default_config()
-    if os.path.exists(path):
-        with open(path, "r", encoding="utf-8") as fh:
-            user = yaml.safe_load(fh) or {}
+    try:
+        try:
+            with open(path, encoding="utf-8") as stream:
+                user = read_config_yaml(stream)
+        except FileNotFoundError:
+            print(f"[config] No config file at {path}; using built-in defaults.")
+            user = {}
+
+        validate_config_structure(user, cfg)
         _deep_merge(cfg, user)
-    else:
-        print(f"[config] No config file at {path}; using built-in defaults.")
+        validate_projection_config(cfg, user)
+        _validate_config(cfg)
+        validate_scenario_config(cfg, run_mode=run_mode)
+        paths = {key: _resolve(ROOT_DIR, value) if value is not None else None
+                 for key, value in cfg["paths"].items()}
+        validate_config_paths(ROOT_DIR, cfg, paths, config_path=path)
+    except RecursionError as exc:
+        raise ConfigError(f"{path}: configuration nesting is too deep or recursive") from exc
+    except (ValueError, OSError, yaml.YAMLError, OverflowError) as exc:
+        raise ConfigError(f"{path}: {exc}") from exc
+    return cfg, paths
 
-    _validate_config(cfg)
-
-    PATHS = {
-        "data_dir": _resolve(ROOT_DIR, cfg["paths"]["data_dir"]),
-        "results_dir": _resolve(ROOT_DIR, cfg["paths"]["results_dir"]),
-        "target_tfr_csv": _resolve(ROOT_DIR, cfg["paths"]["target_tfr_csv"]),
-        "midpoints_csv": _resolve(ROOT_DIR, cfg["paths"]["midpoints_csv"]),
-        "mortality_improvements_csv": _resolve(ROOT_DIR, cfg["paths"]["mortality_improvements_csv"]),  # <-- HERE
-    }
-    return cfg, PATHS
 
 # ----------------------------- existing helpers ------------------------------
 

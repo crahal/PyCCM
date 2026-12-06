@@ -111,8 +111,25 @@ All behavior is controlled via `config.yaml`. Key sections:
   - `mode`: `"no_draws"` or `"draws"`
   - `no_draws_tasks`: list of omission scenarios
   - `draws`: `num_draws`, distributions, label pattern
-- `parallel.processes`: worker threads per grid point
-- `housekeeping.clean_run`: remove results directory before run
+- `parallel.processes`: worker processes for the scenario sweep
+- `maintenance.clean_run`: clear a dedicated PyCCM results directory before writing new outputs
+
+Omitted settings inherit their defaults. PyCCM checks the effective configuration before
+dispatching projection jobs. Errors identify the file and setting, such as
+`projections.step_years` or `runs.no_draws_tasks[0].sample_type`. Use YAML booleans
+(`true`, `false`) and numbers without quotes. Use `null` to disable an optional CSV
+or parameter sweep.
+
+The projection step and period default to one year with unabridging enabled, and
+to the age-band width in abridged mode. Explicit values must match that width.
+The input must contain census population, births, and the selected death sources for
+the starting year. For stochastic runs, `{dist}` and `{i}` distinguish distributions
+and draws in output labels. The command-line `draws` argument selects this mode even
+when the YAML specifies `no_draws`.
+
+With `maintenance.clean_run: true`, choose a results directory containing only
+PyCCM outputs. The program checks for conflicts with inputs and unrelated files
+before running and checks the location again before cleanup.
 
 ---
 

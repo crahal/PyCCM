@@ -336,7 +336,10 @@ class TestMortalityIntegration:
         (tmp_path / "config.yaml").write_text(
             "projections:\n  end_year: 2019\n  death_choices: [censo_2018]\n"
             "mortality:\n  improvement_total: 0\n"
-            "runs:\n  no_draws_tasks: [{sample_type: mid, distribution: null, label: mid}]\n"
+            "parallel: {processes: 1}\n"
+            "runs:\n  no_draws_tasks:\n"
+            "    - {sample_type: mid, label: mid}\n"
+            "    - {sample_type: low, label: low}\n"
         )
 
         rows = []
@@ -359,6 +362,9 @@ class TestMortalityIntegration:
         results = tmp_path / "results"
         life_tables = pd.read_parquet(results / "all_lifetables.parquet")
         projections = pd.read_parquet(results / "all_projections.parquet")
+        # Every configured serial scenario must be written exactly once.
+        assert set(projections.scenario) == {"mid", "low"}
+        assert not projections.duplicated(["scenario", "DPTO_NOMBRE", "year", "Sex", "EDAD"]).any()
         for department, count in infant_deaths.items():
             infant = life_tables.query("DPTO_NOMBRE == @department and Sex == 'F' and EDAD == '0'").iloc[0]
             assert infant.mx == pytest.approx(count / 1000)

@@ -27,6 +27,10 @@ import numpy as np
 import pandas as pd
 from tqdm import tqdm
 
+from config_paths import validate_config_paths
+from config_validation import ConfigError
+from projection_config import validate_projection_inputs
+from scenario_config import sweep_values
 from mortality import make_lifetable
 from fertility import compute_asfr, get_target_params
 from projections import make_projections, save_LL, save_projections
@@ -35,10 +39,9 @@ from data_loaders import (
     correct_valor_for_omission,
     allocate_and_drop_missing_age,
     _load_config,
-    return_default_config,
 )
 from helpers import (
-    _single_year_bins, _widths_from_index, _coerce_list,
+    _single_year_bins, _widths_from_index,
     get_midpoint_weights, _with_suffix, _tfr_from_asfr_df, _normalize_weights_to,
     _smooth_tfr, fill_missing_age_bins, _ridx, _collapse_defunciones_01_24_to_04,
 )
@@ -50,21 +53,15 @@ from abridger import (
 # ------------------------------- Config loading -------------------------------
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 CONFIG_PATH = os.path.join(ROOT_DIR, "config.yaml")
-CFG, PATHS = _load_config(ROOT_DIR, CONFIG_PATH)
+cli_run_mode = "draws" if sys.argv[1:2] == ["draws"] and __name__ in ("__main__", "__mp_main__") else None
+try:
+    CFG, PATHS = _load_config(ROOT_DIR, CONFIG_PATH, run_mode=cli_run_mode)
+except ConfigError as exc:
+    if __name__ == "__main__":
+        raise SystemExit(str(exc)) from None
+    raise
 # Main process PID for logging guard
 _MAIN_PID = os.getpid()
-
-# Maintenance: clean run (delete results_dir)
-if bool(CFG.get("maintenance", {}).get("clean_run", False)):
-    try:
-        if os.path.isdir(PATHS["results_dir"]):
-            shutil.rmtree(PATHS["results_dir"])
-            if os.getpid() == _MAIN_PID:
-                print(f"[maintenance] Removed results_dir: {PATHS['results_dir']}")
-    except Exception as e:
-        if os.getpid() == _MAIN_PID:
-            print(f"[maintenance] Warning: failed to remove results_dir ({e}).")
-os.makedirs(PATHS["results_dir"], exist_ok=True)
 
 # Diagnostics
 PRINT_TARGET_CSV = bool(CFG.get("diagnostics", {}).get("print_target_csv", True))
@@ -111,24 +108,19 @@ LT_NAME_F = FILENAMES.get("lt_F", "lt_F_t.csv")
 LT_NAME_T = FILENAMES.get("lt_T", "lt_T_t.csv")
 
 # ------------------------------ Age scaffolding ------------------------------
-UNABR = bool(CFG.get("unabridging", {}).get("enabled", True))
+UNABR = CFG["unabridging"]["enabled"]
+STEP_YEARS = PROJ["step_years"]
+PERIOD_YEARS = PROJ["period_years"]
 if UNABR:
     EXPECTED_BINS = _single_year_bins()
     EDAD_ORDER = EXPECTED_BINS[:]
-    STEP_YEARS = 1
-    PERIOD_YEARS = 1
     if os.getpid() == _MAIN_PID:
         print("[pipeline] UNABRIDGED mode: single-year ages & annual projections.")
 else:
-    AGEB = CFG["age_bins"]
-    _exp_bins = _coerce_list(AGEB.get("expected_bins", return_default_config()["age_bins"]["expected_bins"]))
-    _order = _coerce_list(AGEB.get("order", return_default_config()["age_bins"]["order"]))
-    EXPECTED_BINS = _exp_bins if _exp_bins is not None else return_default_config()["age_bins"]["expected_bins"]
-    EDAD_ORDER = _order if _order is not None else return_default_config()["age_bins"]["order"]
-    STEP_YEARS = int(PROJ.get("step_years", 5)) or 5
-    PERIOD_YEARS = STEP_YEARS
+    EXPECTED_BINS = CFG["age_bins"]["expected_bins"]
+    EDAD_ORDER = CFG["age_bins"]["order"]
     if os.getpid() == _MAIN_PID:
-        print(f"[pipeline] ABRIDGED mode: 5-year ages & projections every {STEP_YEARS} years.")
+        print(f"[pipeline] ABRIDGED mode: {STEP_YEARS}-year ages & projections every {STEP_YEARS} years.")
 
 # ---------------- Mortality improvements: CSV reader & parameter merge ----------------
 def _coerce_percent_any(x):
@@ -766,7 +758,7 @@ def main_wrapper(conteos, emi, imi, projection_range, sample_type, distribution=
                         mort_improv_F=mort_improv_scalar, mort_improv_M=mort_improv_scalar,
                     )
 
-                if year == END_YEAR and DPTO == "total_nacional":
+                if year + STEP_YEARS > END_YEAR and DPTO == "total_nacional":
                     k = L_FF.shape[0]
                     ages = EDAD_ORDER
                     df_L_FF = pd.DataFrame({
@@ -845,8 +837,11 @@ def main_wrapper(conteos, emi, imi, projection_range, sample_type, distribution=
 if __name__ == "__main__":
     projection_range = range(START_YEAR, END_YEAR + 1, STEP_YEARS)
 
-    data = load_all_data(PATHS["data_dir"])
-    conteos = data["conteos"]
+    try:
+        conteos = load_all_data(PATHS["data_dir"])["conteos"]
+        validate_projection_inputs(CFG, conteos)
+    except (FileNotFoundError, ValueError) as exc:
+        raise SystemExit(f"{CONFIG_PATH}: {exc}") from None
 
     mig_names_out = ["flujo_emigracion"]
     mig_names_in = ["flujo_inmigracion"]
@@ -855,8 +850,6 @@ if __name__ == "__main__":
 
     tasks = []
     mode = CFG.get("runs", {}).get("mode", "no_draws")
-    if len(sys.argv) > 1 and sys.argv[1] == "draws":
-        mode = "draws"
 
     if mode == "draws":
         print("We'll be running this with draws")
@@ -872,7 +865,7 @@ if __name__ == "__main__":
         print("We'll be running this without draws")
         NO_DRAWS_TASKS = CFG["runs"]["no_draws_tasks"]
         for t in NO_DRAWS_TASKS:
-            tasks.append((t["sample_type"], t["distribution"], t["label"]))
+            tasks.append((t["sample_type"], t.get("distribution"), t["label"]))
 
     original_to_csv = pd.DataFrame.to_csv
     def _dummy_to_csv(self, path_or_buf=None, *args, **kwargs):
@@ -962,53 +955,18 @@ if __name__ == "__main__":
         }
         return out
 
+    # A serial worker resets its own per-scenario lists on every job. Keep the
+    # parent totals separate so a sweep collects every scenario exactly once.
+    collected = {name: [] for name in ("lifetables", "asfr", "projections", "leslie")}
+
     def _collect_results(res: dict) -> None:
-        if not res:
-            return
-        if res.get("lifetables") is not None:
-            lifetable_records.append(res["lifetables"])
-        if res.get("asfr") is not None:
-            asfr_records.append(res["asfr"])
-        if res.get("projections") is not None:
-            projection_records.append(res["projections"])
-        if res.get("leslie") is not None:
-            leslie_records.append(res["leslie"])
+        for name, frame in res.items():
+            if frame is not None:
+                collected[name].append(frame)
 
-    def _inclusive_arange(start: float, stop: float, step: float) -> List[float]:
-        if step == 0:
-            return [start]
-        vals = []; v = float(start)
-        if step > 0:
-            while v <= stop + 1e-12: vals.append(v); v += step
-        else:
-            while v >= stop - 1e-12: vals.append(v); v += step
-        if vals: vals[-1] = float(stop)
-        return vals
-
-    tr = CFG["fertility"].get("default_tfr_target_range")
-    if tr:
-        ts, te, tt = float(tr["start"]), float(tr["stop"]), float(tr.get("step", 0.02) or 0.02)
-        if (te < ts and tt > 0) or (te > ts and tt < 0): tt = -tt
-        t_values = _inclusive_arange(ts, te, tt)
-    else:
-        t_values = [float(DEFAULT_TFR_TARGET)]
-
-    mr = CFG["mortality"].get("improvement_total_range")
-    if mr:
-        ms, me, mt = float(mr["start"]), float(mr["stop"]), float(mr.get("step", 0.05) or 0.05)
-        if (me < ms and mt > 0) or (me > ms and mt < 0): mt = -mt
-        m_values = _inclusive_arange(ms, me, mt)
-    else:
-        m_values = [float(MORT_IMPROV_TOTAL_DEFAULT)]
-
-    wr = CFG["mortality"].get("ma_window_range")
-    if wr:
-        ws, we = int(round(float(wr["start"]))), int(round(float(wr["stop"])))
-        ww = int(round(float(wr.get("step", 1)))) or 1
-        if (we < ws and ww > 0) or (we > ws and ww < 0): ww = -ww
-        w_values = list(range(ws, we + (1 if ww > 0 else -1), ww))
-    else:
-        w_values = [int(MORT_MA_WINDOW_DEFAULT)]
+    t_values = sweep_values(CFG["fertility"], "default_tfr_target", 0.02)
+    m_values = sweep_values(CFG["mortality"], "improvement_total", 0.05)
+    w_values = sweep_values(CFG["mortality"], "ma_window", 1)
 
     from itertools import product
     param_combos = list(product(t_values, m_values, w_values))
@@ -1035,7 +993,7 @@ if __name__ == "__main__":
 
     try:
         if PROCS > 1 and len(jobs) > 1:
-            with mp.Pool(processes=PROCS) as pool:
+            with mp.Pool(processes=min(PROCS, len(jobs))) as pool:
                 for res in pool.imap_unordered(_execute_task, jobs, chunksize=chunksize):
                     _collect_results(res)
                     if _GLOBAL_PBAR is not None:
@@ -1053,10 +1011,25 @@ if __name__ == "__main__":
 
     pd.DataFrame.to_csv = original_to_csv
 
+    # Recheck output ownership after the workers finish, before removing or writing files.
+    try:
+        validate_config_paths(ROOT_DIR, CFG, PATHS, config_path=CONFIG_PATH)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"{CONFIG_PATH}: {exc}") from None
+    if bool(CFG.get("maintenance", {}).get("clean_run", False)):
+        try:
+            if os.path.isdir(PATHS["results_dir"]):
+                shutil.rmtree(PATHS["results_dir"])
+                if os.getpid() == _MAIN_PID:
+                    print(f"[maintenance] Removed results_dir: {PATHS['results_dir']}")
+        except OSError as e:
+            if os.getpid() == _MAIN_PID:
+                print(f"[maintenance] Warning: failed to remove results_dir ({e}).")
+            raise SystemExit(1) from None
     os.makedirs(PATHS["results_dir"], exist_ok=True)
 
-    if lifetable_records:
-        df_lt = pd.concat(lifetable_records, ignore_index=True)
+    if collected["lifetables"]:
+        df_lt = pd.concat(collected["lifetables"], ignore_index=True)
         df_lt["age"] = pd.to_numeric(df_lt.get("age", np.nan), errors="coerce")
         df_lt["n"]   = pd.to_numeric(df_lt.get("n",   np.nan), errors="coerce")
         df_lt["qx"]  = pd.to_numeric(df_lt.get("qx",  np.nan), errors="coerce").fillna(0.0)
@@ -1084,16 +1057,16 @@ if __name__ == "__main__":
         df_lt.to_csv(os.path.join(PATHS["results_dir"], "all_lifetables.csv"), index=False)
         df_lt.to_parquet(os.path.join(PATHS["results_dir"], "all_lifetables.parquet"), index=False)
 
-    if asfr_records:
-        df_asfr = pd.concat(asfr_records, ignore_index=True)
+    if collected["asfr"]:
+        df_asfr = pd.concat(collected["asfr"], ignore_index=True)
         cols_asfr = ["DPTO_NOMBRE","death_choice","scenario","default_tfr_target","improvement_total","ma_window","year",
                      "Sex","EDAD","population","births","asfr"]
         df_asfr = df_asfr[[c for c in cols_asfr if c in df_asfr.columns]]
         df_asfr.to_csv(os.path.join(PATHS["results_dir"], "all_asfr.csv"), index=False)
         df_asfr.to_parquet(os.path.join(PATHS["results_dir"], "all_asfr.parquet"), index=False)
 
-    if projection_records:
-        df_proj = pd.concat(projection_records, ignore_index=True)
+    if collected["projections"]:
+        df_proj = pd.concat(collected["projections"], ignore_index=True)
         df_proj = df_proj.rename(columns={"VALOR_corrected": "population"})
         cols_proj = ["DPTO_NOMBRE","death_choice","scenario","default_tfr_target","improvement_total","ma_window",
                      "year","Sex","EDAD","population"]
@@ -1101,8 +1074,8 @@ if __name__ == "__main__":
         df_proj.to_csv(os.path.join(PATHS["results_dir"], "all_projections.csv"), index=False)
         df_proj.to_parquet(os.path.join(PATHS["results_dir"], "all_projections.parquet"), index=False)
 
-    if leslie_records:
-        df_leslie = pd.concat(leslie_records, ignore_index=True)
+    if collected["leslie"]:
+        df_leslie = pd.concat(collected["leslie"], ignore_index=True)
         cols_les = ["DPTO_NOMBRE","death_choice","scenario","default_tfr_target","improvement_total","ma_window",
                     "year","row_EDAD","col_EDAD","matrix_type","value"]
         df_leslie = df_leslie[[c for c in cols_les if c in df_leslie.columns]]

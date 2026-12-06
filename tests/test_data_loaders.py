@@ -158,14 +158,14 @@ class TestLoadConfig:
     def test_merges_with_defaults(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = os.path.join(tmpdir, "config.yaml")
-            test_config = {'projections': {'start_year': 2025}}
+            test_config = {'projections': {'start_year': 2022}}
             with open(config_path, 'w') as f:
                 yaml.dump(test_config, f)
             
             cfg, paths = _load_config(tmpdir, config_path)
             
             # Custom value
-            assert cfg['projections']['start_year'] == 2025
+            assert cfg['projections']['start_year'] == 2022
             # Default value should still exist
             assert 'end_year' in cfg['projections']
     
