@@ -324,7 +324,8 @@ class TestReproducibility:
 class TestMortalityIntegration:
     """Integration tests for mortality calculations."""
 
-    def test_department_retains_its_last_observed_survival(self, tmp_path):
+    @pytest.mark.parametrize("explicit_national", [False, True], ids=["departments", "national-input"])
+    def test_department_survival_and_output_parity_across_worker_counts(self, tmp_path, explicit_national):
         import pyreadr
 
         # Run the CLI with its own config, input and results directories.
@@ -352,11 +353,16 @@ class TestMortalityIntegration:
                     rows.append((department, sex, age, "defunciones", "censo_2018", deaths))
                 rows.append((department, sex, "25", "nacimientos", "EEVV", 20.0))
         counts = pd.DataFrame(rows, columns=["DPTO_NOMBRE", "SEXO", "EDAD", "VARIABLE", "FUENTE", "VALOR"])
+        if explicit_national:
+            national = counts[counts["DPTO_NOMBRE"] == "A"].assign(DPTO_NOMBRE="total_nacional")
+            counts = pd.concat([counts, national], ignore_index=True)
         counts["ANO"] = 2018
         counts["DPTO_CODIGO"] = counts["DPTO_NOMBRE"]
         counts["OMISION"] = np.nan
+        counts.loc[counts["VARIABLE"] == "nacimientos", "OMISION"] = 2
         (tmp_path / "data").mkdir()
         pyreadr.write_rds(str(tmp_path / "data" / "conteos.rds"), counts)
+        (tmp_path / "data" / "target_tfrs.csv").write_text("DPTO_NOMBRE,Target_TFR\nA,1.4\nB,1.8\n")
 
         subprocess.run([sys.executable, str(script_dir / "main_compute.py")], cwd=tmp_path, check=True)
         results = tmp_path / "results"
@@ -364,14 +370,39 @@ class TestMortalityIntegration:
         projections = pd.read_parquet(results / "all_projections.parquet")
         # Every configured serial scenario must be written exactly once.
         assert set(projections.scenario) == {"mid", "low"}
-        assert not projections.duplicated(["scenario", "DPTO_NOMBRE", "year", "Sex", "EDAD"]).any()
-        for department, count in infant_deaths.items():
+        sizes = projections.groupby(["scenario", "DPTO_NOMBRE", "year", "Sex", "EDAD"]).size()
+        assert (sizes[sizes.index.get_level_values("DPTO_NOMBRE") != "total_nacional"] == 1).all()
+        national_copies = 2 if explicit_national else 1
+        assert (sizes.xs("total_nacional", level="DPTO_NOMBRE") == national_copies).all()
+        for department, count in {**infant_deaths, "total_nacional": np.mean(list(infant_deaths.values()))}.items():
             infant = life_tables.query("DPTO_NOMBRE == @department and Sex == 'F' and EDAD == '0'").iloc[0]
             assert infant.mx == pytest.approx(count / 1000)
-            female = projections.query("DPTO_NOMBRE == @department and Sex == 'F'")
+            female = projections.query("DPTO_NOMBRE == @department and Sex == 'F' and scenario == 'mid'")
             newborns = female.query("year == 2019 and EDAD == '0'").population.unique().item()
             yearlings = female.query("year == 2020 and EDAD == '1'").population.unique().item()
-            assert yearlings == pytest.approx(newborns * infant.px)
+            previous_copies = national_copies if department == "total_nacional" else 1
+            assert yearlings == pytest.approx(previous_copies * newborns * infant.px)
+
+        # Two scenarios fill two workers. With four workers, departments can run in parallel.
+        config = tmp_path / "config.yaml"
+        serial_config = config.read_text()
+        # Exercise the normal command under spawn, including on platforms that default to fork.
+        (tmp_path / "sitecustomize.py").write_text(
+            "import multiprocessing\nmultiprocessing.set_start_method('spawn', force=True)\n"
+        )
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(tmp_path), os.environ.get("PYTHONPATH", "")))}
+        for workers in (2, 4):
+            output = tmp_path / f"results-{workers}"
+            config.write_text(serial_config.replace("processes: 1", f"processes: {workers}")
+                              + f"paths: {{results_dir: ./{output.name}}}\n")
+            subprocess.run([sys.executable, str(script_dir / "main_compute.py")],
+                           cwd=tmp_path, env=env, check=True, timeout=60)
+            for name in ("all_lifetables", "all_asfr", "all_projections", "all_leslie_matrices"):
+                assert (output / f"{name}.csv").read_bytes() == (results / f"{name}.csv").read_bytes()
+                pd.testing.assert_frame_equal(
+                    pd.read_parquet(output / f"{name}.parquet"),
+                    pd.read_parquet(results / f"{name}.parquet"), check_exact=True,
+                )
 
     def test_mortality_factor_scales_death_rates_correctly(self):
         """Mortality factor should correctly scale death rates."""

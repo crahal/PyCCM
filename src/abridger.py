@@ -273,7 +273,8 @@ def _unabridge_one_group(g: pd.DataFrame,
                          series_keys: List[str],
                          variable: str,
                          value_col: str,
-                         ridge: float = 1e-6, *, person_years=None, death_bands=()) -> pd.DataFrame:
+                         ridge: float = 1e-6, *, person_years=None, death_bands=(),
+                         first_row=None) -> pd.DataFrame:
     """
     Return single-year rows for one (series_keys) group.
     
@@ -290,14 +291,19 @@ def _unabridge_one_group(g: pd.DataFrame,
     - Rows with open-ended or unparsable EDAD are skipped (handled upstream).
     - Infant adjustment applied only for VARIABLE == 'poblacion_total'.
     """
-    finite = g[g["EDAD_MAX"].notna()].copy()
-    if finite.empty:
+    # Read only the three columns used by the fit. Census groups contain
+    # many metadata columns, and the fit never needs a copy of those rows.
+    if value_col not in g:
+        if g["EDAD_MAX"].isna().all():
+            return pd.DataFrame(columns=[*series_keys, "EDAD", value_col])
+        raise AttributeError(f"Missing value column {value_col!r} for finite age bands")
+    cons = [
+        (int(lo), int(hi), float(total))
+        for lo, hi, total in zip(g["EDAD_MIN"], g["EDAD_MAX"], g[value_col])
+        if pd.notna(hi)
+    ]
+    if not cons:
         return pd.DataFrame(columns=[*series_keys, "EDAD", value_col])
-
-
-    # Constraints (lo, hi, total), hi==None (open-ended) skipped downstream
-    cons = [(int(r.EDAD_MIN), int(r.EDAD_MAX), float(getattr(r, value_col)))
-            for r in finite.itertuples(index=False)]
 
 
     if variable == "defunciones" and death_bands:
@@ -315,41 +321,28 @@ def _unabridge_one_group(g: pd.DataFrame,
 
 
     # Build A,b for constraints
-    A_rows, b_vals = [], []
-    idx = {a: i for i, a in enumerate(ages)}
-    for lo, hi, total in cons:
-        if hi is None:
-            continue
-        row = np.zeros(len(ages), dtype=float)
-        if lo == hi:
-            if lo in idx:
-                row[idx[lo]] = 1.0
-        else:
-            for a in range(lo, hi + 1):
-                if a in idx:
-                    row[idx[a]] += 1.0
-        if row.sum() > 0:
-            A_rows.append(row)
-            b_vals.append(total)
-
-    # Handle empty case
-    if not A_rows:
+    # Each inclusive age interval occupies a contiguous slice of the row.
+    finite_bands = [(lo, hi, total) for lo, hi, total in cons if hi is not None and lo <= hi]
+    if not finite_bands:
         return pd.DataFrame(columns=[*series_keys, "EDAD", value_col])
-
-    # Smoothing
-    A = np.vstack(A_rows)
-    b = np.asarray(b_vals, dtype=float)
+    A = np.zeros((len(finite_bands), len(ages)), dtype=float)
+    b = np.empty(len(finite_bands), dtype=float)
+    for i, (lo, hi, total) in enumerate(finite_bands):
+        A[i, lo - lo_support : hi - lo_support + 1] = 1.0
+        b[i] = total
     x = _solve_smooth(A, b, n=len(ages), ridge=ridge)
 
     if variable == "defunciones" and death_bands:
         # Clipping a negative spline estimate can inflate a whole band's deaths.
         # Keep the fitted shape within each reported total used by the life table.
-        fitted = {age: x[idx[age]] for age in ages if age <= 4}
+        fitted = {age: x[age - lo_support] for age in ages if age <= 4}
         for age, count in _under_five_points(death_bands, fitted).items():
-            x[idx[age]] = count
+            x[age - lo_support] = count
     
+    if first_row is None:
+        first_row = g.iloc[0]
     out = pd.DataFrame({
-        **{col: g.iloc[0][col] if col in g.columns else np.nan for col in series_keys},
+        **{col: first_row.get(col, np.nan) for col in series_keys},
         "EDAD": [str(a) for a in ages],
         value_col: x
     })
@@ -406,32 +399,31 @@ def unabridge_df(df: pd.DataFrame,
             person_years = _table_person_years(life_table)
 
     outputs = []
-    passthrough = []
+    keep_cols = [*series_keys, "EDAD", value_col]
+    groups = work.groupby(series_keys, dropna=False)
+    # Open ages pass through after the fitted rows, in group order and then
+    # original row order. Gather them once instead of copying each subgroup.
+    open_mask = work["EDAD_MAX"].isna()
+    if open_mask.any():
+        order = groups.ngroup()[open_mask].to_numpy().argsort(kind="stable")
+        openp = work.loc[open_mask].iloc[order].reindex(columns=keep_cols)
+    else:
+        openp = pd.DataFrame(columns=keep_cols)
 
-    # Process each group 
-    for _, g in work.groupby(series_keys, dropna=False):
+    for _, g in groups:
         if "VARIABLE" not in series_keys and "VARIABLE" in g and g["VARIABLE"].nunique() > 1:
             raise ValueError("Include VARIABLE in series_keys when a group contains multiple variables")
-        var = g.iloc[0]["VARIABLE"] if "VARIABLE" in g.columns else ""
-        # single-year/open-ended passthrough (EDAD_MAX is NaN => open-ended or unparsable)
-        open_or_nan = g[g["EDAD_MAX"].isna()].copy()
-        if not open_or_nan.empty:
-            keep_cols = [*series_keys, "EDAD", value_col]
-            for c in keep_cols:
-                if c not in open_or_nan.columns:
-                    open_or_nan[c] = np.nan
-            passthrough.append(open_or_nan[keep_cols].copy())
-
-
-        bands = death_bands.get(_series_key(g.iloc[0], match_keys), ())
+        first = g.iloc[0]
+        var = first.get("VARIABLE", "")
+        bands = death_bands.get(_series_key(first, match_keys), ()) if death_bands else ()
         out = _unabridge_one_group(g, series_keys, variable=str(var), value_col=value_col,
-                                   ridge=ridge, person_years=person_years, death_bands=bands)
+                                   ridge=ridge, person_years=person_years, death_bands=bands,
+                                   first_row=first)
         if not out.empty:
             outputs.append(out)
 
 
-    single = pd.concat(outputs, ignore_index=True) if outputs else pd.DataFrame(columns=[*series_keys, "EDAD", value_col])
-    openp  = pd.concat(passthrough, ignore_index=True) if passthrough else pd.DataFrame(columns=[*series_keys, "EDAD", value_col])
+    single = pd.concat(outputs, ignore_index=True) if outputs else pd.DataFrame(columns=keep_cols)
     result = pd.concat([single, openp], ignore_index=True)
     return result
 
@@ -675,6 +667,12 @@ def harmonize_conteos_to_90plus(
 
     # Deduplicate grouping columns to avoid Pandas insertion errors.
     group_top = list(dict.fromkeys(series_keys + ["VARIABLE"]))
+    group_final = list(dict.fromkeys(group_top + ["EDAD"]))
+    if not df.empty and not df["EDAD"].astype(str).str.strip().isin(["70+", "80+"]).any():
+        # Already harmonized counts only need duplicate aggregation. Keep the
+        # same inferred column types as the records produced by the split path.
+        out = pd.DataFrame(df[group_final + [value_col]].to_dict("list"))
+        return out.groupby(group_final, dropna=False, as_index=False)[value_col].sum()
     out_rows: List[Dict] = []
 
 
@@ -735,7 +733,6 @@ def harmonize_conteos_to_90plus(
 
     out = pd.DataFrame(out_rows)
     # Final aggregation with deduplicated groupers.
-    group_final = list(dict.fromkeys(series_keys + ["VARIABLE", "EDAD"]))
     out = (
         out.groupby(group_final, dropna=False, as_index=False)[value_col]
            .sum()

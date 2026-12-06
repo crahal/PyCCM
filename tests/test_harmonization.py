@@ -647,6 +647,20 @@ class TestIntegration:
             df.sort_values("EDAD").reset_index(drop=True)
         )
 
+    def test_already_harmonized_duplicate_ages_are_aggregated_in_input_order(self):
+        df = pd.DataFrame({
+            "DPTO": pd.Categorical(["B", "A", "B", "B"], categories=["C", "B", "A"]),
+            "VARIABLE": ["defunciones"] * 4,
+            "EDAD": ["90+"] * 4,
+            "VALOR_corrected": np.array([1, 10, 2**54, 2], dtype=np.float32),
+        })
+        expected = pd.DataFrame({
+            "DPTO": ["A", "B"], "VARIABLE": ["defunciones"] * 2,
+            "EDAD": ["90+"] * 2, "VALOR_corrected": [10.0, float(2**54)],
+        })
+        result = harmonize_conteos_to_90plus(df, series_keys=["DPTO"])
+        pd.testing.assert_frame_equal(result, expected, check_exact=True)
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])

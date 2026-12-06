@@ -364,6 +364,21 @@ class TestUnabridgeOneGroup:
 class TestUnabridgeDf:
     """Test full DataFrame unabridging"""
 
+    def test_open_ages_preserve_group_and_original_row_order(self):
+        counts = pd.DataFrame({
+            "series": ["B", None, "A", "B", "B", "A"],
+            "EDAD": ["90+", "unknown", "85+", "unknown", "5", "90+"],
+            "VALOR": [11., 12., 13., 14., 15., 16.],
+        }, index=[4, 2, 5, 1, 3, 0])
+        result = unabridge_df(counts, series_keys=["series"], value_col="VALOR")
+
+        assert result["EDAD"].tolist() == ["5", "85+", "90+", "90+", "unknown", "unknown"]
+        pd.testing.assert_frame_equal(
+            result.iloc[1:].reset_index(drop=True),
+            counts.iloc[[2, 5, 0, 3, 1]].reset_index(drop=True),
+            check_exact=True,
+        )
+
     def test_bolivar_baseline_uses_matching_census_death_bands(self):
         rows = [
             # Raw 2018 Bolívar female census counts from conteos.rds.

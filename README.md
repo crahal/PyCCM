@@ -42,7 +42,7 @@ Population projection pipeline with single-year ages ("unabridged") and joint pa
   - Target TFR range
   - Mortality improvement totals
   - Life-table smoothing MA window
-- **Parallel execution** across grid points/tasks
+- **Parallel execution** across scenarios or across departments within a projection year
 - **Consolidated outputs** per artifact type (CSV + Parquet)
 - Reproducible seeds per scenario label
 - Optional midpoints blending (EEVV vs. Census) for deaths
@@ -111,7 +111,7 @@ All behavior is controlled via `config.yaml`. Key sections:
   - `mode`: `"no_draws"` or `"draws"`
   - `no_draws_tasks`: list of omission scenarios
   - `draws`: `num_draws`, distributions, label pattern
-- `parallel.processes`: worker processes for the scenario sweep
+- `parallel.processes` sets the maximum number of worker processes for a run.
 - `maintenance.clean_run`: clear a dedicated PyCCM results directory before writing new outputs
 
 Omitted settings inherit their defaults. PyCCM checks the effective configuration before
@@ -141,10 +141,11 @@ PyCCM builds a **Cartesian grid** over the configured ranges:
 - `mortality.improvement_total_range`
 - `mortality.ma_window_range`
 
-For each grid point, the configured **tasks** (e.g., `mid/low/high_omissions`) are run, optionally **in parallel**.
+Each grid point runs every configured task. Larger sweeps and draw ensembles can run whole scenarios in parallel. For a single scenario or a small sweep with many departments, workers project departments in parallel within each year. The national calculation then finishes before the next year starts.
 
 - Total scenarios = `#grid_points × #tasks`
-- Progress bar reflects `#grid_points × #tasks × #death_choices × #years`
+- The progress bar counts department and national steps across all scenarios, death sources and years.
+- CSV and Parquet rows follow the configured scenario order regardless of which worker finishes first. Draws retain their label-based seeds.
 
 Set worker count in `config.yaml`:
 

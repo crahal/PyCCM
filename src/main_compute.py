@@ -10,18 +10,23 @@
 #     * all_leslie_matrices.{csv,parquet}
 #     * all_projections.{csv,parquet}
 # - Single global TQDM progress bar; no nested bars.
-# - Optional maintenance.clean_run to delete results_dir before running.
+# - Publish all outputs after every job succeeds, honoring maintenance.clean_run.
 # - Intermediate per-scenario file I/O is suppressed during the sweep;
 #   only the final concatenated outputs are written.
 # ------------------------------------------------------------------------------
 
 
 from __future__ import annotations
-from typing import Optional, Dict, List
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
+from dataclasses import dataclass
+from functools import cache, partial
+from itertools import product
+from typing import Callable, NamedTuple
 import os
 import sys
 import zlib
-import shutil
 import multiprocessing as mp
 import numpy as np
 import pandas as pd
@@ -33,7 +38,8 @@ from projection_config import validate_projection_inputs
 from scenario_config import sweep_values
 from mortality import make_lifetable
 from fertility import compute_asfr, get_target_params
-from projections import make_projections, save_LL, save_projections
+from projections import make_projections
+from projection_output import ProjectionOutput
 from data_loaders import (
     load_all_data,
     correct_valor_for_omission,
@@ -42,11 +48,11 @@ from data_loaders import (
 )
 from helpers import (
     _single_year_bins, _widths_from_index,
-    get_midpoint_weights, _with_suffix, _tfr_from_asfr_df, _normalize_weights_to,
+    get_midpoint_weights, _tfr_from_asfr_df, _normalize_weights_to,
     _smooth_tfr, fill_missing_age_bins, _ridx, _collapse_defunciones_01_24_to_04,
 )
 from abridger import (
-    unabridge_all, save_unabridged,
+    unabridge_all,
     harmonize_migration_to_90plus, harmonize_conteos_to_90plus,
 )
 
@@ -61,7 +67,7 @@ except ConfigError as exc:
         raise SystemExit(str(exc)) from None
     raise
 # Main process PID for logging guard
-_MAIN_PID = os.getpid()
+_MAIN_PID = os.getpid() if mp.current_process().name == "MainProcess" else None
 
 # Diagnostics
 PRINT_TARGET_CSV = bool(CFG.get("diagnostics", {}).get("print_target_csv", True))
@@ -160,12 +166,12 @@ def _coerce_int_pos(x):
     except Exception:
         return None
 
-def _read_mortality_improvements_csv(path_csv: Optional[str]) -> Dict[str, dict]:
+def _read_mortality_improvements_csv(path_csv: str | None) -> dict[str, dict]:
     """
     Read per-DPTO mortality improvement parameters from CSV.
     SILENT: does not print. Presence/absence is reported by _load_supplementaries().
     """
-    params_by_dpto: Dict[str, dict] = {}
+    params_by_dpto: dict[str, dict] = {}
     csv_path = path_csv or PATHS.get("mortality_improvements_csv")
     if not csv_path or not os.path.exists(csv_path):
         return params_by_dpto
@@ -324,529 +330,480 @@ def _load_supplementaries(paths: dict, *, default_midpoint: float) -> dict:
 
 SUPP = _load_supplementaries(PATHS, default_midpoint=DEFAULT_MIDPOINT)
 
-# ---------------------------- Aggregator data structures ----------------------------
-lifetable_records: List[pd.DataFrame] = []
-asfr_records: List[pd.DataFrame] = []
-projection_records: List[pd.DataFrame] = []
-leslie_records: List[pd.DataFrame] = []
+# Inputs to a department step contain only the age profiles needed for this year.
+class BySex(NamedTuple):
+    male: pd.Series
+    female: pd.Series
 
-# Global progress bar handle (single bar)
-_GLOBAL_PBAR = None
-# Async progress queue for cross-process updates
-_PROGRESS_QUEUE = None
 
-# --------------------------------- main logic ---------------------------------
-def main_wrapper(conteos, emi, imi, projection_range, sample_type, distribution=None, draw=None, supp: dict | None = None):
-    """
-    Perform projections for the given sample_type (or draw). All supplementary
-    inputs (targets, convergence years, midpoint weights) are passed via `supp`.
+class Observations(NamedTuple):
+    births: BySex
+    deaths: BySex
 
-    Progress: for each (death_choice, year) pair completed, increment the single
-    global progress bar once (so total steps = #combos × #tasks × #death_choices × #years).
-    """
-    if supp is None:
-        supp = {"targets": None, "target_conv_years": None, "midpoint_weights": {}}
 
-    target_tfrs = supp.get("targets", None)
-    target_conv_years = supp.get("target_conv_years", None) or {}
-    midpoint_weights = supp.get("midpoint_weights", {}) or {}
+class FertilityBaseline(NamedTuple):
+    year: int
+    tfr: float
+    weights: pd.Series
 
-    scenario_name = str(sample_type)
-    if distribution is not None and draw:
-        scenario_name = str(draw)
-    if scenario_name.endswith("_omissions"):
-        scenario_name = scenario_name[:-10]
 
-    dptos_in_input = list(conteos["DPTO_NOMBRE"].unique())
-    DTPO_list = dptos_in_input + ["total_nacional"]
-    suffix = f"_{draw}" if distribution is not None else ""
+@dataclass
+class UnitStep:
+    department: str
+    year: int
+    death_choice: str
+    observations: Observations
+    population: BySex
+    national_population: BySex
+    migration: BySex
+    life_tables: tuple | None
+    fertility: FertilityBaseline | None
+    national_fertility: FertilityBaseline | None
+    target: float | Callable
+    convergence_years: int
+    mortality_factor: float
+    use_ma: bool
+    ma_window: int
 
-    asfr_weights = {}
-    asfr_baseline = {}
 
-    def _midpoint_for(dpto_name: str) -> float:
+class UnitResult(NamedTuple):
+    male: pd.DataFrame
+    female: pd.DataFrame
+    total: pd.DataFrame
+    life_tables: tuple
+    fertility: FertilityBaseline
+    lifetable_output: pd.DataFrame | None
+    asfr_output: pd.DataFrame
+    leslie_output: pd.DataFrame | None
+
+
+def _by_sex(frame):
+    return BySex(*(frame.loc[frame["SEXO"] == sex].groupby("EDAD")["VALOR_corrected"].sum()
+                   for sex in (1, 2)))
+
+
+def _project_unit(task: UnitStep) -> UnitResult:
+    """Project one unit from the preceding year's state. There is no worker-local history."""
+    DPTO, year, death_choice = task.department, task.year, task.death_choice
+    edad_order = EDAD_ORDER
+    conteos_all_M_n_t, conteos_all_F_n_t = task.observations.births
+    conteos_all_M_d_t, conteos_all_F_d_t = task.observations.deaths
+
+    def net_flow(population, national, flow):
+        ratio = _ridx(population, edad_order).div(national.replace(0, np.nan))
+        ratio = ratio.replace([np.inf, -np.inf], np.nan).fillna(1.0)
+        return PERIOD_YEARS * (ratio * flow).fillna(0.0)
+
+    net_M = net_flow(task.population.male, task.national_population.male, task.migration.male)
+    net_F = net_flow(task.population.female, task.national_population.female, task.migration.female)
+    conteos_all_M_p_t = (_ridx(task.population.male, edad_order) + (net_M / 2.0)).clip(lower=1e-9)
+    conteos_all_F_p_t = (_ridx(task.population.female, edad_order) + (net_F / 2.0)).clip(lower=1e-9)
+    life_tables = task.life_tables
+    lifetable_output = None
+    leslie_output = None
+    deaths_sum = float(conteos_all_M_d_t.sum() + conteos_all_F_d_t.sum())
+    rebuild_lt_this_year = (
+        (death_choice == "EEVV" and (year <= LAST_OBS_YEAR["EEVV"]) and deaths_sum > 0.0)
+        or (death_choice in ("censo_2018", "midpoint") and year == START_YEAR and deaths_sum > 0.0)
+    )
+
+    if rebuild_lt_this_year:
+        exp_M = fill_missing_age_bins(conteos_all_M_p_t, edad_order)
+        exp_F = fill_missing_age_bins(conteos_all_F_p_t, edad_order)
+        deaths_M = fill_missing_age_bins(conteos_all_M_d_t, edad_order)
+        deaths_F = fill_missing_age_bins(conteos_all_F_d_t, edad_order)
+        lt_M_t = make_lifetable(
+            deaths_M.index,
+            exp_M,
+            deaths_M,
+            use_ma=task.use_ma,
+            ma_window=task.ma_window,
+        )
+        lt_F_t = make_lifetable(
+            deaths_F.index,
+            exp_F,
+            deaths_F,
+            use_ma=task.use_ma,
+            ma_window=task.ma_window,
+        )
+        lt_T_t = make_lifetable(
+            deaths_M.index,
+            exp_M + exp_F,
+            deaths_M + deaths_F,
+            use_ma=task.use_ma,
+            ma_window=task.ma_window,
+        )
+        if lt_M_t is not None and lt_F_t is not None and lt_T_t is not None:
+            life_tables = (lt_F_t, lt_M_t)
+            # Store lifetables for every year we rebuild them (not just start year)
+            lt_M_df = lt_M_t.reset_index(); lt_M_df["Sex"] = "M"
+            lt_F_df = lt_F_t.reset_index(); lt_F_df["Sex"] = "F"
+            lt_T_df = lt_T_t.reset_index(); lt_T_df["Sex"] = "T"
+            lt_df_all = pd.concat([lt_M_df, lt_F_df, lt_T_df], ignore_index=True)
+            lt_df_all["DPTO_NOMBRE"] = DPTO
+            lt_df_all["death_choice"] = death_choice
+            lt_df_all["year"] = year
+            lifetable_output = lt_df_all
+
+    cutoff = LAST_OBS_YEAR.get(death_choice, START_YEAR)
+    key = (DPTO, death_choice)
+
+    asfr_df = compute_asfr(
+        conteos_all_F_n_t.index,
+        pd.Series(conteos_all_F_p_t[conteos_all_F_p_t.index.isin(conteos_all_F_n_t.index)]),
+        pd.Series(conteos_all_F_n_t) + pd.Series(conteos_all_M_n_t),
+    ).astype(float)
+
+    if year <= cutoff:
+        TFR0 = _tfr_from_asfr_df(asfr_df)
+        if not np.isfinite(TFR0) or TFR0 <= 0.0:
+            prior = task.fertility or task.national_fertility
+            if prior is None:
+                raise ValueError(f"No usable ASFR for {key} in year {year} and no prior weights available.")
+            w_norm = _normalize_weights_to(asfr_df.index, prior.weights)
+            asfr_df["asfr"] = (w_norm * prior.tfr).astype(float)
+            TFR0 = _tfr_from_asfr_df(asfr_df)
+
+        w = asfr_df["asfr"] / TFR0
+        fertility = FertilityBaseline(year, TFR0, w)
+        asfr = asfr_df
+    else:
+        fertility = task.fertility
+        if fertility is None:
+            raise KeyError(f"No baseline ASFR weights stored for {key}; did you process year {cutoff} first?")
+        w = fertility.weights
+        target = task.target(asfr_df.index) if callable(task.target) else task.target
+        TFR_t = _smooth_tfr(
+            fertility.tfr, target, task.convergence_years, year - fertility.year, kind=SMOOTH_KIND, **SMOOTH_KW,
+        )
+
+        proj_df = asfr_df.copy()
+        proj_df["population"] = np.nan
+        proj_df["births"] = np.nan
+        w_norm = _normalize_weights_to(proj_df.index, w)
+        proj_df["asfr"] = (w_norm * TFR_t).astype(float)
+
+        widths = _widths_from_index(proj_df.index)
+        chk = float(np.sum(proj_df["asfr"].values * widths))
+        if not np.isfinite(chk) or abs(chk - TFR_t) > 1e-6:
+            raise AssertionError(f"Normalization failed for {key} year {year}: {chk} vs {TFR_t}")
+        asfr = proj_df
+
+    asfr_out = asfr.reset_index().rename(columns={"index": "EDAD"})
+    asfr_out["DPTO_NOMBRE"] = DPTO
+    asfr_out["Sex"] = "F"
+    asfr_out["death_choice"] = death_choice
+    asfr_out["year"] = year
+
+    if life_tables is None:
+        raise RuntimeError(f"No observed life table for {DPTO} ({death_choice}) by {year}.")
+    lt_F_t, lt_M_t = life_tables
+
+    mort_factor = task.mortality_factor
+    mort_improv_scalar = float(np.clip(1.0 - mort_factor, 0.0, 0.999999))
+
+    L_MM, L_MF, L_FF, age_structures_df_M, age_structures_df_F, age_structures_df_T = make_projections(
+        net_F, net_M, len(lt_F_t) - 1, 1, 2,
+        _ridx(conteos_all_M_n_t, edad_order), _ridx(conteos_all_F_n_t, edad_order),
+        lt_F_t, lt_M_t,
+        _ridx(conteos_all_F_p_t, edad_order), _ridx(conteos_all_M_p_t, edad_order),
+        asfr, 100000, year, DPTO, death_choice=death_choice,
+        mort_improv_F=mort_improv_scalar, mort_improv_M=mort_improv_scalar,
+    )
+
+    if year + STEP_YEARS > END_YEAR and DPTO == "total_nacional":
+        k = L_FF.shape[0]
+        ages = EDAD_ORDER
+        df_L_FF = pd.DataFrame({
+            "row_EDAD": np.repeat(ages, k),
+            "col_EDAD": np.tile(ages, k),
+            "value": L_FF.flatten()
+        }); df_L_FF["matrix_type"] = "L_FF"
+        df_L_MF = pd.DataFrame({
+            "row_EDAD": np.repeat(ages, k),
+            "col_EDAD": np.tile(ages, k),
+            "value": L_MF.flatten()
+        }); df_L_MF["matrix_type"] = "L_MF"
+        df_L_MM = pd.DataFrame({
+            "row_EDAD": np.repeat(ages, k),
+            "col_EDAD": np.tile(ages, k),
+            "value": L_MM.flatten()
+        }); df_L_MM["matrix_type"] = "L_MM"
+        df_L = pd.concat([df_L_FF, df_L_MF, df_L_MM], ignore_index=True)
+        df_L["DPTO_NOMBRE"] = DPTO
+        df_L["death_choice"] = death_choice
+        df_L["year"] = year
+        leslie_output = df_L
+
+    return UnitResult(age_structures_df_M, age_structures_df_F, age_structures_df_T,
+                      life_tables, fertility, lifetable_output, asfr_out, leslie_output)
+
+
+def _project_scenario(conteos, emi, imi, sample_type, distribution=None, draw=None,
+                      supp=None, *, department_pool=None, workers=1, progress=None):
+    """Finish departments, then the national projection, before advancing a year."""
+    supp = supp or {}
+    targets = supp.get("targets")
+    if targets is not None:
+        parsed = {unit: _coerce_float(value) for unit, value in targets.items()}
+        targets = {unit: value for unit, value in parsed.items() if value is not None and np.isfinite(value)}
+    convergence = {}
+    for unit, value in (supp.get("target_conv_years") or {}).items():
         try:
-            return float(midpoint_weights.get(dpto_name, DEFAULT_MIDPOINT))
-        except Exception:
-            return DEFAULT_MIDPOINT
-
-    def _is_finite_number(x) -> bool:
-        try:
-            return np.isfinite(float(x))
-        except Exception:
-            return False
-
-    def _dept_target_or_default(dpto_name: str) -> float:
-        if (target_tfrs is not None) and (dpto_name in target_tfrs) and _is_finite_number(target_tfrs[dpto_name]):
-            return float(target_tfrs[dpto_name])
-        return float(DEFAULT_TFR_TARGET)
-
-    def _conv_years_for_unit(dpto_name: str) -> int:
-        if (target_conv_years is not None) and (dpto_name in target_conv_years):
-            try:
-                cy = int(target_conv_years[dpto_name])
-                if cy > 0:
-                    return cy
-            except Exception:
-                pass
-        return CONV_YEARS
-
-    def _national_weighted_target(year: int, death_choice: str, asfr_age_index, proj_F_local: pd.DataFrame) -> float:
-        dptos_no_nat = [d for d in DTPO_list if d != "total_nacional"]
-        asfr_ages = pd.Index(asfr_age_index).astype(str)
-        if (year == START_YEAR) or (death_choice != "EEVV"):
-            base = (
-                conteos[
-                    (conteos["VARIABLE"] == "poblacion_total")
-                    & (conteos["FUENTE"] == "censo_2018")
-                    & (conteos["SEXO"] == 2)
-                    & (conteos["ANO"] == START_YEAR)
-                    & (conteos["DPTO_NOMBRE"].isin(dptos_no_nat))
-                ].copy()
-            )
-            exp_by_dpto = base[base["EDAD"].isin(asfr_ages)].groupby("DPTO_NOMBRE")["VALOR_corrected"].sum()
+            years = int(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if years > 0:
+            convergence[unit] = years
+    midpoints = {unit: _coerce_float(value) for unit, value in (supp.get("midpoint_weights") or {}).items()}
+    scenario = str(draw if distribution is not None and draw else sample_type).removesuffix("_omissions")
+    national = "total_nacional"
+    units = list(conteos["DPTO_NOMBRE"].unique()) + [national]
+    departments = [unit for unit in units if unit != national]
+    # Some inputs include an explicit national series. The model processes
+    # the national calculation at its input position and again at the end.
+    batches = []
+    batch = []
+    for unit in units:
+        if unit == national:
+            batches.append(batch)
+            batch = []
         else:
-            base = (
-                proj_F_local[
-                    (proj_F_local["year"] == year)
-                    & (proj_F_local["death_choice"] == death_choice)
-                    & (proj_F_local["DPTO_NOMBRE"].isin(dptos_no_nat))
-                ].copy()
-            )
-            exp_by_dpto = base[base["EDAD"].isin(asfr_ages)].groupby("DPTO_NOMBRE")["VALOR_corrected"].sum()
+            batch.append(unit)
+    counts = {unit: rows for unit, rows in conteos.groupby("DPTO_NOMBRE", sort=False, observed=True)}
+    counts[national] = conteos.loc[conteos["DPTO_NOMBRE"] != national]
+    census = counts[national].loc[(counts[national]["VARIABLE"] == "poblacion_total")
+                                  & (counts[national]["FUENTE"] == "censo_2018")
+                                  & (counts[national]["ANO"] == START_YEAR)]
+    initial = {unit: _by_sex(rows) for unit, rows in census.groupby("DPTO_NOMBRE", sort=False, observed=True)}
+    initial[national] = _by_sex(census)
+    empty_population = _by_sex(census.iloc[:0])
+    national_start = BySex(*(s.reindex(EDAD_ORDER, fill_value=0).astype(float) for s in initial[national]))
 
-        exp_by_dpto = exp_by_dpto.fillna(0.0)
-        total_exp = float(exp_by_dpto.sum())
-        if not np.isfinite(total_exp) or total_exp <= 0.0:
-            t_list = [_dept_target_or_default(d) for d in dptos_no_nat]
-            return float(np.mean(t_list)) if len(t_list) else float(DEFAULT_TFR_TARGET)
+    @cache
+    def observations(unit, choice, observed_year):
+        rows = counts[unit]
+        rows = rows.loc[rows["ANO"] == observed_year]
+        births = rows.loc[(rows["VARIABLE"] == "nacimientos") & (rows["FUENTE"] == "EEVV")]
+        deaths = rows.loc[rows["VARIABLE"] == "defunciones"]
+        if choice == "midpoint":
+            keys = ["DPTO_NOMBRE", "SEXO", "EDAD", "ANO", "VARIABLE"]
+            deaths = pd.merge(deaths.loc[deaths["FUENTE"] == "EEVV"], deaths.loc[deaths["FUENTE"] == "censo_2018"],
+                              on=keys, suffixes=("_EEVV", "_censo"))
+            weight = deaths["DPTO_NOMBRE"].map(midpoints).astype(float).clip(0.0, 1.0).fillna(DEFAULT_MIDPOINT)
+            deaths["VALOR_corrected"] = (weight * deaths["VALOR_corrected_EEVV"]
+                                         + (1.0 - weight) * deaths["VALOR_corrected_censo"])
+        else:
+            deaths = deaths.loc[deaths["FUENTE"] == choice]
+        return Observations(_by_sex(births), _by_sex(deaths))
 
-        num = 0.0
-        for d in dptos_no_nat:
-            Ei = float(exp_by_dpto.get(d, 0.0)); wi = Ei / total_exp
-            ti = _dept_target_or_default(d); num += wi * ti
-        return float(num)
+    @cache
+    def migration(flows_year):
+        def by_age(frame, sex):
+            rows = frame.loc[(frame["ANO"] == flows_year) & (frame["SEXO"] == sex)]
+            return rows.groupby("EDAD")["VALOR"].sum().reindex(EDAD_ORDER, fill_value=0)
+        return BySex(*(by_age(imi, sex) - by_age(emi, sex) for sex in (1, 2)))
 
-    def _target_for_this_unit(dpto_name: str, year: int, death_choice: str, asfr_age_index, proj_F_local) -> float:
-        if target_tfrs is None:
-            return float(DEFAULT_TFR_TARGET)
-        if dpto_name != "total_nacional":
-            return _dept_target_or_default(dpto_name)
-        if ("total_nacional" in target_tfrs) and _is_finite_number(target_tfrs["total_nacional"]):
-            return float(target_tfrs["total_nacional"])
-        return _national_weighted_target(year, death_choice, asfr_age_index, proj_F_local)
+    def weighted_target(exposures, ages):
+        by_department = exposures.loc[exposures["EDAD"].isin(pd.Index(ages).astype(str))]
+        weights = by_department.groupby("DPTO_NOMBRE")["VALOR_corrected"].sum().fillna(0.0)
+        total = float(weights.sum())
+        if not np.isfinite(total) or total <= 0:
+            return float(np.mean([unit_targets[unit] for unit in departments]))
+        # Preserve the model's department order and scalar accumulation.
+        result = 0.0
+        for unit in departments:
+            result += (float(weights.get(unit, 0.0)) / total) * unit_targets[unit]
+        return result
 
-    scenario_lifetable_frames = []
-    scenario_asfr_frames = []
-    scenario_projections_frames = []
-    scenario_leslie_frames = []
-
-    for death_choice in DEATH_CHOICES:
-        proj_F = pd.DataFrame()
-        proj_M = pd.DataFrame()
-        proj_T = pd.DataFrame()
-        asfr_years_list = []
-        latest_lifetables = {}
-
+    unit_targets = {unit: (targets or {}).get(unit, DEFAULT_TFR_TARGET) for unit in units}
+    mort_params = {unit: _params_for_dpto(unit) for unit in units}
+    output = {kind: [] for kind in ("lifetables", "asfr", "projections", "leslie")}
+    for choice in DEATH_CHOICES:
+        previous = {}
+        projection_frames = {sex: [] for sex in ("F", "M", "T")}
         for year in range(START_YEAR, END_YEAR + 1, STEP_YEARS):
-            year_asfr_list = []
-            for DPTO in (dptos_in_input + ["total_nacional"]):
-                if DPTO != "total_nacional":
-                    conteos_all = conteos[conteos["DPTO_NOMBRE"] == DPTO]
-                else:
-                    conteos_all = conteos[conteos["DPTO_NOMBRE"] != DPTO]
+            observed_year = min(year, LAST_OBS_YEAR["EEVV"]) if choice == "EEVV" else START_YEAR
+            latest_national = previous.get(national)
+            denominator = (national_start if latest_national is None else
+                           BySex(*(_ridx(frame.set_index("EDAD")["VALOR_corrected"], EDAD_ORDER)
+                                   for frame in (latest_national.male, latest_national.female))))
+            flow = migration(min(year, FLOWS_LATEST_YEAR))
 
-                conteos_all_M = conteos_all[conteos_all["SEXO"] == 1.0]
-                conteos_all_F = conteos_all[conteos_all["SEXO"] == 2.0]
-
-                if death_choice == "censo_2018":
-                    year_for_deaths = START_YEAR
-                    conteos_all_M = conteos_all_M[conteos_all_M["ANO"] == START_YEAR]
-                    conteos_all_F = conteos_all_F[conteos_all_F["ANO"] == START_YEAR]
-                    conteos_all_M_d = conteos_all_M[
-                        (conteos_all_M["VARIABLE"] == "defunciones") & (conteos_all_M["FUENTE"] == "censo_2018")
-                    ]
-                    conteos_all_F_d = conteos_all_F[
-                        (conteos_all_F["VARIABLE"] == "defunciones") & (conteos_all_F["FUENTE"] == "censo_2018")
-                    ]
-
-                elif death_choice == "EEVV":
-                    year_for_deaths = min(year, LAST_OBS_YEAR["EEVV"])
-                    conteos_all_M = conteos_all_M[conteos_all_M["ANO"] == year_for_deaths]
-                    conteos_all_F = conteos_all_F[conteos_all_F["ANO"] == year_for_deaths]
-                    conteos_all_M_d = conteos_all_M[
-                        (conteos_all_M["VARIABLE"] == "defunciones") & (conteos_all_M["FUENTE"] == "EEVV")
-                    ]
-                    conteos_all_F_d = conteos_all_F[
-                        (conteos_all_F["VARIABLE"] == "defunciones") & (conteos_all_F["FUENTE"] == "EEVV")
-                    ]
-
-                elif death_choice == "midpoint":
-                    year_for_deaths = START_YEAR
-                    conteos_all_M = conteos_all_M[conteos_all_M["ANO"] == START_YEAR]
-                    conteos_all_F = conteos_all_F[conteos_all_F["ANO"] == START_YEAR]
-
-                    merge_keys = ["DPTO_NOMBRE", "SEXO", "EDAD", "ANO", "VARIABLE"]
-                    M_d1 = conteos_all_M[(conteos_all_M["VARIABLE"] == "defunciones") & (conteos_all_M["FUENTE"] == "EEVV")]
-                    F_d1 = conteos_all_F[(conteos_all_F["VARIABLE"] == "defunciones") & (conteos_all_F["FUENTE"] == "EEVV")]
-                    M_d2 = conteos_all_M[(conteos_all_M["VARIABLE"] == "defunciones") & (conteos_all_M["FUENTE"] == "censo_2018")]
-                    F_d2 = conteos_all_F[(conteos_all_F["VARIABLE"] == "defunciones") & (conteos_all_F["FUENTE"] == "censo_2018")]
-
-                    conteos_all_M_d = pd.merge(M_d1, M_d2, on=merge_keys, suffixes=("_EEVV", "_censo"))
-                    w_M = conteos_all_M_d["DPTO_NOMBRE"].map(_midpoint_for).astype(float).clip(0.0, 1.0).fillna(DEFAULT_MIDPOINT)
-                    conteos_all_M_d["VALOR_corrected"] = (
-                        w_M * conteos_all_M_d["VALOR_corrected_EEVV"] + (1.0 - w_M) * conteos_all_M_d["VALOR_corrected_censo"]
-                    )
-                    conteos_all_M_d = conteos_all_M_d[["DPTO_NOMBRE", "SEXO", "EDAD", "ANO", "VARIABLE", "VALOR_corrected"]]
-
-                    conteos_all_F_d = pd.merge(F_d1, F_d2, on=merge_keys, suffixes=("_EEVV", "_censo"))
-                    w_F = conteos_all_F_d["DPTO_NOMBRE"].map(_midpoint_for).astype(float).clip(0.0, 1.0).fillna(DEFAULT_MIDPOINT)
-                    conteos_all_F_d["VALOR_corrected"] = (
-                        w_F * conteos_all_F_d["VALOR_corrected_EEVV"] + (1.0 - w_F) * conteos_all_F_d["VALOR_corrected_censo"]
-                    )
-                    conteos_all_F_d = conteos_all_F_d[["DPTO_NOMBRE", "SEXO", "EDAD", "ANO", "VARIABLE", "VALOR_corrected"]]
-                else:
-                    raise ValueError(f"Unknown death_choice: {death_choice}")
-
-                # births (EEVV)
-                conteos_all_M_n = conteos_all_M[
-                    (conteos_all_M["VARIABLE"] == "nacimientos") & (conteos_all_M["FUENTE"] == "EEVV")
-                ]
-                conteos_all_F_n = conteos_all_F[
-                    (conteos_all_F["VARIABLE"] == "nacimientos") & (conteos_all_F["FUENTE"] == "EEVV")
-                ]
-
-                # exposures used to compute rates
-                if year == START_YEAR:
-                    conteos_all_M_p = conteos_all_M[
-                        (conteos_all_M["VARIABLE"] == "poblacion_total") & (conteos_all_M["FUENTE"] == "censo_2018")
-                    ]
-                    conteos_all_F_p = conteos_all_F[
-                        (conteos_all_F["VARIABLE"] == "poblacion_total") & (conteos_all_F["FUENTE"] == "censo_2018")
-                    ]
-                else:
-                    conteos_all_F_p = proj_F[
-                        (proj_F["year"] == year) & (proj_F["DPTO_NOMBRE"] == DPTO) & (proj_F["death_choice"] == death_choice)
-                    ]
-                    conteos_all_M_p = proj_M[
-                        (proj_M["year"] == year) & (proj_M["DPTO_NOMBRE"] == DPTO) & (proj_M["death_choice"] == death_choice)
-                    ]
-
-                # Aggregate by EDAD to avoid duplicate labels downstream
-                conteos_all_M_n_t = conteos_all_M_n.groupby("EDAD")["VALOR_corrected"].sum()
-                conteos_all_F_n_t = conteos_all_F_n.groupby("EDAD")["VALOR_corrected"].sum()
-                conteos_all_M_d_t = conteos_all_M_d.groupby("EDAD")["VALOR_corrected"].sum()
-                conteos_all_F_d_t = conteos_all_F_d.groupby("EDAD")["VALOR_corrected"].sum()
-                conteos_all_M_p_t = conteos_all_M_p.groupby("EDAD")["VALOR_corrected"].sum()
-                conteos_all_F_p_t = conteos_all_F_p.groupby("EDAD")["VALOR_corrected"].sum()
-
-                if year > START_YEAR:
-                    conteos_all_F_p_t_updated = conteos_all_F_p_t.copy()
-                    conteos_all_M_p_t_updated = conteos_all_M_p_t.copy()
-
-                edad_order = EDAD_ORDER
-
-                if year == START_YEAR:
-                    lhs_M = _ridx(conteos_all_M_p_t, edad_order).rename("lhs")
-                    rhs_M = (
-                        conteos[
-                            (conteos["DPTO_NOMBRE"] != "total_nacional")
-                            & (conteos["SEXO"] == 1) & (conteos["ANO"] == START_YEAR)
-                            & (conteos["VARIABLE"] == "poblacion_total") & (conteos["FUENTE"] == "censo_2018")
-                        ]
-                        .groupby("EDAD")["VALOR_corrected"].sum()
-                        .reindex(edad_order, fill_value=0).astype(float).rename("rhs")
-                    )
-                    ratio_M = lhs_M.div(rhs_M.replace(0, np.nan))
-
-                    lhs_F = _ridx(conteos_all_F_p_t, edad_order).rename("lhs")
-                    rhs_F = (
-                        conteos[
-                            (conteos["DPTO_NOMBRE"] != "total_nacional")
-                            & (conteos["SEXO"] == 2) & (conteos["ANO"] == START_YEAR)
-                            & (conteos["VARIABLE"] == "poblacion_total") & (conteos["FUENTE"] == "censo_2018")
-                        ]
-                        .groupby("EDAD")["VALOR_corrected"].sum()
-                        .reindex(edad_order, fill_value=0).astype(float).rename("rhs")
-                    )
-                    ratio_F = lhs_F.div(rhs_F.replace(0, np.nan))
-                else:
-                    lhs_M = _ridx(conteos_all_M_p_t, edad_order).rename("lhs")
-                    rhs_M = proj_M[
-                        (proj_M["year"] == year) & (proj_M["DPTO_NOMBRE"] == "total_nacional") & (proj_M["death_choice"] == death_choice)
-                    ].set_index("EDAD")["VALOR_corrected"]
-                    rhs_M = _ridx(rhs_M, edad_order).rename("rhs")
-                    ratio_M = lhs_M.div(rhs_M.replace(0, np.nan))
-
-                    lhs_F = _ridx(conteos_all_F_p_t, edad_order).rename("lhs")
-                    rhs_F = proj_F[
-                        (proj_F["year"] == year) & (proj_F["DPTO_NOMBRE"] == "total_nacional") & (proj_F["death_choice"] == death_choice)
-                    ].set_index("EDAD")["VALOR_corrected"]
-                    rhs_F = _ridx(rhs_F, edad_order).rename("rhs")
-                    ratio_F = lhs_F.div(rhs_F.replace(0, np.nan))
-
-                ratio_M = ratio_M.replace([np.inf, -np.inf], np.nan).fillna(1.0)
-                ratio_F = ratio_F.replace([np.inf, -np.inf], np.nan).fillna(1.0)
-
-                flows_year = min(year, FLOWS_LATEST_YEAR)
-                imi_age_M = (
-                    imi.loc[(imi["ANO"] == flows_year) & (imi["SEXO"] == 1)].groupby("EDAD")["VALOR"].sum().reindex(edad_order, fill_value=0)
-                )
-                emi_age_M = (
-                    emi.loc[(emi["ANO"] == flows_year) & (emi["SEXO"] == 1)].groupby("EDAD")["VALOR"].sum().reindex(edad_order, fill_value=0)
-                )
-                net_M_annual = ratio_M * (imi_age_M - emi_age_M)
-
-                imi_age_F = (
-                    imi.loc[(imi["ANO"] == flows_year) & (imi["SEXO"] == 2)].groupby("EDAD")["VALOR"].sum().reindex(edad_order, fill_value=0)
-                )
-                emi_age_F = (
-                    emi.loc[(emi["ANO"] == flows_year) & (emi["SEXO"] == 2)].groupby("EDAD")["VALOR"].sum().reindex(edad_order, fill_value=0)
-                )
-                net_F_annual = ratio_F * (imi_age_F - emi_age_F)
-
-                net_M_annual = net_M_annual.fillna(0.0)
-                net_F_annual = net_F_annual.fillna(0.0)
-
-                net_M = PERIOD_YEARS * net_M_annual
-                net_F = PERIOD_YEARS * net_F_annual
-
-                conteos_all_M_p_t = (_ridx(conteos_all_M_p_t, edad_order) + (net_M / 2.0)).clip(lower=1e-9)
-                conteos_all_F_p_t = (_ridx(conteos_all_F_p_t, edad_order) + (net_F / 2.0)).clip(lower=1e-9)
-                if year > START_YEAR:
-                    conteos_all_M_p_t_updated = (_ridx(conteos_all_M_p_t_updated, edad_order) + (net_M / 2.0)).clip(lower=1e-9)
-                    conteos_all_F_p_t_updated = (_ridx(conteos_all_F_p_t_updated, edad_order) + (net_F / 2.0)).clip(lower=1e-9)
-
-                deaths_sum = float(conteos_all_M_d_t.sum() + conteos_all_F_d_t.sum())
-                rebuild_lt_this_year = (
-                    (death_choice == "EEVV" and (year <= LAST_OBS_YEAR["EEVV"]) and deaths_sum > 0.0)
-                    or (death_choice in ("censo_2018", "midpoint") and year == START_YEAR and deaths_sum > 0.0)
+            def step(unit):
+                prior = previous.get(unit)
+                population = (initial.get(unit, empty_population) if prior is None else
+                              BySex(*(frame.groupby("EDAD")["VALOR_corrected"].sum()
+                                      for frame in (prior.male, prior.female))))
+                if unit == national:
+                    prior = latest_national
+                target = unit_targets[unit]
+                if (unit == national and targets is not None and national not in targets
+                        and year > LAST_OBS_YEAR.get(choice, START_YEAR)):
+                    exposures = (census.loc[census["SEXO"] == 2] if choice != "EEVV" else
+                                 pd.concat([previous[d].female for d in departments], ignore_index=True))
+                    target = partial(weighted_target, exposures)
+                return UnitStep(
+                    department=unit, year=year, death_choice=choice,
+                    observations=observations(unit, choice, observed_year),
+                    population=population, national_population=denominator, migration=flow,
+                    life_tables=prior.life_tables if prior else None,
+                    fertility=prior.fertility if prior else None,
+                    national_fertility=latest_national.fertility if latest_national else None,
+                    target=target, convergence_years=convergence.get(unit, CONV_YEARS),
+                    mortality_factor=_mortality_factor_for_year(year, unit),
+                    use_ma=mort_params[unit]["use_ma"], ma_window=mort_params[unit]["ma_window"],
                 )
 
-                par_dp = _params_for_dpto(DPTO)
-                USE_MA = bool(par_dp.get("use_ma", MORT_USE_MA_DEFAULT))
-                MA_WIN = int(par_dp.get("ma_window", MORT_MA_WINDOW_DEFAULT))
-
-                if rebuild_lt_this_year:
-                    if year > START_YEAR:
-                        exp_M = fill_missing_age_bins(conteos_all_M_p_t_updated, edad_order)
-                        exp_F = fill_missing_age_bins(conteos_all_F_p_t_updated, edad_order)
-                    else:
-                        exp_M = fill_missing_age_bins(conteos_all_M_p_t, edad_order)
-                        exp_F = fill_missing_age_bins(conteos_all_F_p_t, edad_order)
-
-                    lt_M_t = make_lifetable(
-                        fill_missing_age_bins(conteos_all_M_d_t, edad_order).index,
-                        exp_M,
-                        fill_missing_age_bins(conteos_all_M_d_t, edad_order),
-                        use_ma=USE_MA,
-                        ma_window=MA_WIN,
-                    )
-                    lt_F_t = make_lifetable(
-                        fill_missing_age_bins(conteos_all_F_d_t, edad_order).index,
-                        exp_F,
-                        fill_missing_age_bins(conteos_all_F_d_t, edad_order),
-                        use_ma=USE_MA,
-                        ma_window=MA_WIN,
-                    )
-                    lt_T_t = make_lifetable(
-                        fill_missing_age_bins(conteos_all_M_d_t, edad_order).index,
-                        exp_M + exp_F,
-                        fill_missing_age_bins(conteos_all_M_d_t, edad_order)
-                        + fill_missing_age_bins(conteos_all_F_d_t, edad_order),
-                        use_ma=USE_MA,
-                        ma_window=MA_WIN,
-                    )
-                    if lt_M_t is not None and lt_F_t is not None and lt_T_t is not None:
-                        latest_lifetables[DPTO] = (lt_F_t, lt_M_t)
-                        # Store lifetables for every year we rebuild them (not just start year)
-                        lt_M_df = lt_M_t.reset_index(); lt_M_df["Sex"] = "M"
-                        lt_F_df = lt_F_t.reset_index(); lt_F_df["Sex"] = "F"
-                        lt_T_df = lt_T_t.reset_index(); lt_T_df["Sex"] = "T"
-                        lt_df_all = pd.concat([lt_M_df, lt_F_df, lt_T_df], ignore_index=True)
-                        lt_df_all["DPTO_NOMBRE"] = DPTO
-                        lt_df_all["death_choice"] = death_choice
-                        lt_df_all["year"] = year
-                        scenario_lifetable_frames.append(lt_df_all)
-
-                cutoff = LAST_OBS_YEAR.get(death_choice, START_YEAR)
-                key = (DPTO, death_choice)
-
-                asfr_df = compute_asfr(
-                    conteos_all_F_n_t.index,
-                    pd.Series(conteos_all_F_p_t[conteos_all_F_p_t.index.isin(conteos_all_F_n_t.index)]),
-                    pd.Series(conteos_all_F_n_t) + pd.Series(conteos_all_M_n_t),
-                ).astype(float)
-
-                if year <= cutoff:
-                    TFR0 = _tfr_from_asfr_df(asfr_df)
-                    if not np.isfinite(TFR0) or TFR0 <= 0.0:
-                        if key in asfr_weights and key in asfr_baseline:
-                            w_norm = _normalize_weights_to(asfr_df.index, asfr_weights[key])
-                            TFR0 = float(asfr_baseline[key]["TFR0"])
-                            asfr_df["asfr"] = (w_norm * TFR0).astype(float)
-                        else:
-                            nat_key = ("total_nacional", death_choice)
-                            if nat_key in asfr_weights and nat_key in asfr_baseline:
-                                w_norm = _normalize_weights_to(asfr_df.index, asfr_weights[nat_key])
-                                TFR0 = float(asfr_baseline[nat_key]["TFR0"])
-                                asfr_df["asfr"] = (w_norm * TFR0).astype(float)
-                            else:
-                                raise ValueError(f"No usable ASFR for {key} in year {year} and no prior weights available.")
-                        TFR0 = _tfr_from_asfr_df(asfr_df)
-
-                    w = asfr_df["asfr"] / TFR0
-                    asfr_weights[key] = w
-                    asfr_baseline[key] = {"year": year, "TFR0": TFR0}
-                    asfr = asfr_df
+            results = []
+            national_results = []
+            for batch in batches:
+                tasks = [step(unit) for unit in batch]
+                if department_pool is None:
+                    results.extend(map(_project_unit, tasks))
                 else:
-                    if key not in asfr_weights or key not in asfr_baseline:
-                        raise KeyError(f"No baseline ASFR weights stored for {key}; did you process year {cutoff} first?")
-                    w = asfr_weights[key]
-                    base = asfr_baseline[key]
-                    step = year - base["year"]
+                    chunksize = max(1, len(tasks) // (2 * workers))
+                    results.extend(department_pool.map(_project_unit, tasks, chunksize=chunksize))
+                latest_national = _project_unit(step(national))
+                results.append(latest_national)
+                national_results.append(latest_national)
+            previous = dict(zip(units, results))
+            if len(national_results) > 1:
+                # Migration shares and next year's national exposure use every
+                # national row emitted at the preceding step.
+                previous[national] = latest_national._replace(
+                    male=pd.concat([r.male for r in national_results], ignore_index=True),
+                    female=pd.concat([r.female for r in national_results], ignore_index=True),
+                )
+            for result in results:
+                if result.lifetable_output is not None:
+                    output["lifetables"].append(result.lifetable_output)
+                output["asfr"].append(result.asfr_output)
+                if result.leslie_output is not None:
+                    output["leslie"].append(result.leslie_output)
+                projection_frames["F"].append(result.female)
+                projection_frames["M"].append(result.male)
+                projection_frames["T"].append(result.total)
+            if progress is not None:
+                progress.update(len(units))
 
-                    conv_years_local = _conv_years_for_unit(DPTO)
-                    TFR_TARGET_LOCAL = _target_for_this_unit(DPTO, year, death_choice, asfr_df.index, proj_F)
+        for sex, frames in projection_frames.items():
+            frame = pd.concat(frames, ignore_index=True)
+            frame["Sex"] = sex
+            output["projections"].append(frame)
 
-                    TFR_t = _smooth_tfr(
-                        base["TFR0"], TFR_TARGET_LOCAL, conv_years_local, step, kind=SMOOTH_KIND, **SMOOTH_KW,
-                    )
+    result = {}
+    for kind, frames in output.items():
+        if frames:
+            frame = pd.concat(frames, ignore_index=True)
+            frame["scenario"] = scenario
+            frame["default_tfr_target"] = float(DEFAULT_TFR_TARGET)
+            frame["improvement_total"] = float(MORT_IMPROV_TOTAL_DEFAULT)
+            frame["ma_window"] = int(MORT_MA_WINDOW_DEFAULT)
+            result[kind] = frame
+    return result
 
-                    proj_df = asfr_df.copy()
-                    proj_df["population"] = np.nan
-                    proj_df["births"] = np.nan
-                    w_norm = _normalize_weights_to(proj_df.index, w)
-                    proj_df["asfr"] = (w_norm * TFR_t).astype(float)
 
-                    widths = _widths_from_index(proj_df.index)
-                    chk = float(np.sum(proj_df["asfr"].values * widths))
-                    if not np.isfinite(chk) or abs(chk - TFR_t) > 1e-6:
-                        raise AssertionError(f"Normalization failed for {key} year {year}: {chk} vs {TFR_t}")
-                    asfr = proj_df
+# Retain the notebook-facing accumulators; the CLI streams each scenario directly.
+lifetable_records = []
+asfr_records = []
+projection_records = []
+leslie_records = []
 
-                asfr_out = asfr.reset_index().rename(columns={"index": "EDAD"})
-                asfr_out["DPTO_NOMBRE"] = DPTO
-                asfr_out["Sex"] = "F"
-                asfr_out["death_choice"] = death_choice
-                asfr_out["year"] = year
-                year_asfr_list.append(asfr_out)
 
-                if DPTO not in latest_lifetables:
-                    raise RuntimeError(f"No observed life table for {DPTO} ({death_choice}) by {year}.")
-                lt_F_t, lt_M_t = latest_lifetables[DPTO]
+def main_wrapper(conteos, emi, imi, projection_range, sample_type, distribution=None, draw=None, supp=None):
+    """Append one configured projection to the four in-memory record lists."""
+    frames = _project_scenario(conteos, emi, imi, sample_type, distribution, draw, supp)
+    for kind, records in (("lifetables", lifetable_records), ("asfr", asfr_records),
+                          ("projections", projection_records), ("leslie", leslie_records)):
+        if kind in frames:
+            records.append(frames[kind])
 
-                mort_factor = _mortality_factor_for_year(year, DPTO)
-                mort_improv_scalar = float(np.clip(1.0 - mort_factor, 0.0, 0.999999))
 
-                if year == START_YEAR:
-                    L_MM, L_MF, L_FF, age_structures_df_M, age_structures_df_F, age_structures_df_T = make_projections(
-                        net_F, net_M, len(lt_F_t) - 1, 1, 2,
-                        _ridx(conteos_all_M_n_t, edad_order), _ridx(conteos_all_F_n_t, edad_order),
-                        lt_F_t, lt_M_t,
-                        _ridx(conteos_all_F_p_t, edad_order), _ridx(conteos_all_M_p_t, edad_order),
-                        asfr, 100000, year, DPTO, death_choice=death_choice,
-                        mort_improv_F=mort_improv_scalar, mort_improv_M=mort_improv_scalar,
-                    )
-                else:
-                    L_MM, L_MF, L_FF, age_structures_df_M, age_structures_df_F, age_structures_df_T = make_projections(
-                        net_F, net_M, len(lt_F_t) - 1, 1, 2,
-                        _ridx(conteos_all_M_n_t, edad_order), _ridx(conteos_all_F_n_t, edad_order),
-                        lt_F_t, lt_M_t,
-                        _ridx(conteos_all_F_p_t_updated, edad_order), _ridx(conteos_all_M_p_t_updated, edad_order),
-                        asfr, 100000, year, DPTO, death_choice=death_choice,
-                        mort_improv_F=mort_improv_scalar, mort_improv_M=mort_improv_scalar,
-                    )
+def _prepare_inputs(conteos):
+    """Allocate missing ages once for all scenarios, before drawing any random numbers."""
+    subsets = []
+    for variable in ("defunciones", "nacimientos", "poblacion_total"):
+        rows = conteos.loc[conteos["VARIABLE"] == variable].copy()
+        rows["VALOR_withmissing"] = rows["VALOR"]
+        rows["VALOR_corrected"] = np.nan
+        if not UNABR and variable == "defunciones":
+            rows = _collapse_defunciones_01_24_to_04(rows)
+        subsets.append(allocate_and_drop_missing_age(rows))
+    return (subsets, conteos.loc[conteos["VARIABLE"] == "flujo_emigracion"].copy(),
+            conteos.loc[conteos["VARIABLE"] == "flujo_inmigracion"].copy())
 
-                if year + STEP_YEARS > END_YEAR and DPTO == "total_nacional":
-                    k = L_FF.shape[0]
-                    ages = EDAD_ORDER
-                    df_L_FF = pd.DataFrame({
-                        "row_EDAD": np.repeat(ages, k),
-                        "col_EDAD": np.tile(ages, k),
-                        "value": L_FF.flatten()
-                    }); df_L_FF["matrix_type"] = "L_FF"
-                    df_L_MF = pd.DataFrame({
-                        "row_EDAD": np.repeat(ages, k),
-                        "col_EDAD": np.tile(ages, k),
-                        "value": L_MF.flatten()
-                    }); df_L_MF["matrix_type"] = "L_MF"
-                    df_L_MM = pd.DataFrame({
-                        "row_EDAD": np.repeat(ages, k),
-                        "col_EDAD": np.tile(ages, k),
-                        "value": L_MM.flatten()
-                    }); df_L_MM["matrix_type"] = "L_MM"
-                    df_L = pd.concat([df_L_FF, df_L_MF, df_L_MM], ignore_index=True)
-                    df_L["DPTO_NOMBRE"] = DPTO
-                    df_L["death_choice"] = death_choice
-                    df_L["year"] = year
-                    scenario_leslie_frames.append(df_L)
 
-                proj_F = pd.concat([proj_F, age_structures_df_F], axis=0, ignore_index=True, sort=False)
-                proj_M = pd.concat([proj_M, age_structures_df_M], axis=0, ignore_index=True, sort=False)
-                proj_T = pd.concat([proj_T, age_structures_df_T], axis=0, ignore_index=True, sort=False)
+def _init_scenario_worker(inputs):
+    global _SCENARIO_INPUTS
+    _SCENARIO_INPUTS = inputs
 
-            if year_asfr_list:
-                year_df_all = pd.concat(year_asfr_list, ignore_index=True)
-                asfr_years_list.append(year_df_all)
 
-            if _GLOBAL_PBAR is not None:
-                _GLOBAL_PBAR.update(1)
+def _run_scenario(job):
+    return _execute_task(job, _SCENARIO_INPUTS)
 
-        if asfr_years_list:
-            death_choice_asfr_df = pd.concat(asfr_years_list, ignore_index=True)
-            scenario_asfr_frames.append(death_choice_asfr_df)
 
-        proj_F["Sex"] = "F"; proj_M["Sex"] = "M"; proj_T["Sex"] = "T"
-        proj_all = pd.concat([proj_F, proj_M, proj_T], axis=0, ignore_index=True, sort=False)
-        scenario_projections_frames.append(proj_all)
+def _execute_task(args, inputs, *, department_pool=None, workers=1, progress=None):
+    sample_type, dist, label, tfr_target, mort_impr, ma_win = args
+    global DEFAULT_TFR_TARGET, MORT_IMPROV_TOTAL_DEFAULT, MORT_MA_WINDOW_DEFAULT
+    DEFAULT_TFR_TARGET = float(tfr_target)
+    MORT_IMPROV_TOTAL_DEFAULT = float(mort_impr)
+    MORT_MA_WINDOW_DEFAULT = int(ma_win)
+    np.random.seed(zlib.adler32(label.encode("utf8")) & 0xFFFFFFFF)
 
-    if scenario_lifetable_frames:
-        scen_lt_df = pd.concat(scenario_lifetable_frames, ignore_index=True)
-        scen_lt_df["scenario"] = scenario_name
-        scen_lt_df["default_tfr_target"] = float(DEFAULT_TFR_TARGET)
-        scen_lt_df["improvement_total"] = float(MORT_IMPROV_TOTAL_DEFAULT)
-        scen_lt_df["ma_window"] = int(MORT_MA_WINDOW_DEFAULT)
-        lifetable_records.append(scen_lt_df)
+    subsets, emi, imi = inputs
+    processed_subsets = []
+    for rows in subsets:
+        df_var = rows.copy()
+        df_var.loc[:, "VALOR_corrected"] = correct_valor_for_omission(
+            df_var, sample_type, distribution=dist, valor_col="VALOR_withmissing"
+        )
+        processed_subsets.append(df_var)
+    df = pd.concat(processed_subsets, ignore_index=True)
+    SERIES_KEYS = ["DPTO_NOMBRE", "DPTO_CODIGO", "ANO", "SEXO", "VARIABLE", "FUENTE", "OMISION"]
 
-    if scenario_asfr_frames:
-        scen_asfr_df = pd.concat(scenario_asfr_frames, ignore_index=True)
-        scen_asfr_df["scenario"] = scenario_name
-        scen_asfr_df["default_tfr_target"] = float(DEFAULT_TFR_TARGET)
-        scen_asfr_df["improvement_total"] = float(MORT_IMPROV_TOTAL_DEFAULT)
-        scen_asfr_df["ma_window"] = int(MORT_MA_WINDOW_DEFAULT)
-        asfr_records.append(scen_asfr_df)
+    if UNABR:
+        df = harmonize_conteos_to_90plus(df, SERIES_KEYS, value_col="VALOR_corrected")
+        pop_ref = df[df["VARIABLE"] == "poblacion_total"].copy()
+        emi_90 = harmonize_migration_to_90plus(
+            emi, pop_ref, SERIES_KEYS, value_col="VALOR", pop_value_col="VALOR_corrected"
+        )
+        imi_90 = harmonize_migration_to_90plus(
+            imi, pop_ref, SERIES_KEYS, value_col="VALOR", pop_value_col="VALOR_corrected"
+        )
+        unabridged = unabridge_all(
+            df=df, emi=emi_90, imi=imi_90, series_keys=SERIES_KEYS, conteos_value_col="VALOR_corrected", ridge=1e-6,
+        )
+        conteos_in, emi_in, imi_in = unabridged["conteos"], unabridged["emi"], unabridged["imi"]
+    else:
+        conteos_in, emi_in, imi_in = df, emi, imi
 
-    if scenario_projections_frames:
-        scen_proj_df = pd.concat(scenario_projections_frames, ignore_index=True)
-        scen_proj_df["scenario"] = scenario_name
-        scen_proj_df["default_tfr_target"] = float(DEFAULT_TFR_TARGET)
-        scen_proj_df["improvement_total"] = float(MORT_IMPROV_TOTAL_DEFAULT)
-        scen_proj_df["ma_window"] = int(MORT_MA_WINDOW_DEFAULT)
-        projection_records.append(scen_proj_df)
+    return _project_scenario(conteos_in, emi_in, imi_in, label, dist, label, supp=SUPP,
+                             department_pool=department_pool, workers=workers, progress=progress)
 
-    if scenario_leslie_frames:
-        scen_les_df = pd.concat(scenario_leslie_frames, ignore_index=True)
-        scen_les_df["scenario"] = scenario_name
-        scen_les_df["default_tfr_target"] = float(DEFAULT_TFR_TARGET)
-        scen_les_df["improvement_total"] = float(MORT_IMPROV_TOTAL_DEFAULT)
-        scen_les_df["ma_window"] = int(MORT_MA_WINDOW_DEFAULT)
-        leslie_records.append(scen_les_df)
 
-# ----------------------------------- main -------------------------------------
+def _ordered_scenarios(pool, jobs, workers):
+    """Bound completed results in memory even if an early scenario runs slowly."""
+    jobs = iter(jobs)
+    pending = deque()
+    for _ in range(workers):
+        pending.append(pool.submit(_run_scenario, next(jobs)))
+    while pending:
+        result = pending.popleft().result()
+        job = next(jobs, None)
+        if job is not None:
+            pending.append(pool.submit(_run_scenario, job))
+        yield result
+
+
 if __name__ == "__main__":
-    projection_range = range(START_YEAR, END_YEAR + 1, STEP_YEARS)
-
     try:
         conteos = load_all_data(PATHS["data_dir"])["conteos"]
         validate_projection_inputs(CFG, conteos)
     except (FileNotFoundError, ValueError) as exc:
         raise SystemExit(f"{CONFIG_PATH}: {exc}") from None
 
-    mig_names_out = ["flujo_emigracion"]
-    mig_names_in = ["flujo_inmigracion"]
-    emi = conteos[conteos["VARIABLE"].isin(mig_names_out)].copy()
-    imi = conteos[conteos["VARIABLE"].isin(mig_names_in)].copy()
+    inputs = _prepare_inputs(conteos)
 
     tasks = []
     mode = CFG.get("runs", {}).get("mode", "no_draws")
@@ -867,114 +824,16 @@ if __name__ == "__main__":
         for t in NO_DRAWS_TASKS:
             tasks.append((t["sample_type"], t.get("distribution"), t["label"]))
 
-    original_to_csv = pd.DataFrame.to_csv
-    def _dummy_to_csv(self, path_or_buf=None, *args, **kwargs):
-        try:
-            if isinstance(path_or_buf, str) and (
-                "lifetables" in path_or_buf.split(os.sep)
-                or os.path.join("projections") in path_or_buf
-                or "unabridged" in path_or_buf.split(os.sep)
-            ):
-                return None
-        except Exception:
-            pass
-        return original_to_csv(self, path_or_buf, *args, **kwargs)
-
-    pd.DataFrame.to_csv = _dummy_to_csv
-    import abridger as _abr_mod, projections as _proj_mod
-    _abr_mod.save_unabridged = lambda objs, out_dir: None
-    _proj_mod.save_LL = lambda *args, **kwargs: None
-    _proj_mod.save_projections = lambda *args, **kwargs: None
-
-    def _execute_task(args):
-        sample_type, dist, label, tfr_target, mort_impr, ma_win = args
-        global DEFAULT_TFR_TARGET, MORT_IMPROV_TOTAL_DEFAULT, MORT_MA_WINDOW_DEFAULT, _GLOBAL_PBAR
-        global lifetable_records, asfr_records, projection_records, leslie_records
-        # Set scenario-level defaults for this job
-        DEFAULT_TFR_TARGET = float(tfr_target)
-        MORT_IMPROV_TOTAL_DEFAULT = float(mort_impr)
-        MORT_MA_WINDOW_DEFAULT = int(ma_win)
-        # Disable global progress bar inside workers (parent tracks progress)
-        _GLOBAL_PBAR = None
-
-        # Local aggregators per process
-        lifetable_records = []
-        asfr_records = []
-        projection_records = []
-        leslie_records = []
-        seed = zlib.adler32(label.encode("utf8")) & 0xFFFFFFFF
-        np.random.seed(seed)
-
-        df = conteos.copy()
-        df["VALOR_withmissing"] = df["VALOR"]
-        df["VALOR_corrected"]   = np.nan
-
-        processed_subsets = []
-        for var in ["defunciones", "nacimientos", "poblacion_total"]:
-            mask = df["VARIABLE"] == var
-            df_var = df.loc[mask].copy()
-            if (not UNABR) and (var == "defunciones"):
-                df_var = _collapse_defunciones_01_24_to_04(df_var)
-            df_var = allocate_and_drop_missing_age(df_var)
-            df_var.loc[:, "VALOR_corrected"] = correct_valor_for_omission(
-                df_var, sample_type, distribution=dist, valor_col="VALOR_withmissing"
-            )
-            processed_subsets.append(df_var)
-
-        df = pd.concat(processed_subsets, axis=0, ignore_index=True)
-        df = df[df["EDAD"].notna()].copy()
-
-        SERIES_KEYS = ["DPTO_NOMBRE", "DPTO_CODIGO", "ANO", "SEXO", "VARIABLE", "FUENTE", "OMISION"]
-
-        if UNABR:
-            df = harmonize_conteos_to_90plus(df, SERIES_KEYS, value_col="VALOR_corrected")
-            pop_ref = df[df["VARIABLE"] == "poblacion_total"].copy()
-            emi_90 = harmonize_migration_to_90plus(
-                emi, pop_ref, SERIES_KEYS, value_col="VALOR", pop_value_col="VALOR_corrected"
-            )
-            imi_90 = harmonize_migration_to_90plus(
-                imi, pop_ref, SERIES_KEYS, value_col="VALOR", pop_value_col="VALOR_corrected"
-            )
-            unabridged = unabridge_all(
-                df=df, emi=emi_90, imi=imi_90, series_keys=SERIES_KEYS, conteos_value_col="VALOR_corrected", ridge=1e-6,
-            )
-            conteos_in = unabridged["conteos"]; emi_in = unabridged["emi"]; imi_in = unabridged["imi"]
-        else:
-            conteos_in = df; emi_in = emi.copy(); imi_in = imi.copy()
-
-        if dist is None:
-            main_wrapper(conteos_in, emi_in, imi_in, projection_range, label, supp=SUPP)
-        else:
-            main_wrapper(conteos_in, emi_in, imi_in, projection_range, "draw", dist, label, supp=SUPP)
-
-        out = {
-            "lifetables": pd.concat(lifetable_records, ignore_index=True) if lifetable_records else None,
-            "asfr": pd.concat(asfr_records, ignore_index=True) if asfr_records else None,
-            "projections": pd.concat(projection_records, ignore_index=True) if projection_records else None,
-            "leslie": pd.concat(leslie_records, ignore_index=True) if leslie_records else None,
-        }
-        return out
-
-    # A serial worker resets its own per-scenario lists on every job. Keep the
-    # parent totals separate so a sweep collects every scenario exactly once.
-    collected = {name: [] for name in ("lifetables", "asfr", "projections", "leslie")}
-
-    def _collect_results(res: dict) -> None:
-        for name, frame in res.items():
-            if frame is not None:
-                collected[name].append(frame)
-
     t_values = sweep_values(CFG["fertility"], "default_tfr_target", 0.02)
     m_values = sweep_values(CFG["mortality"], "improvement_total", 0.05)
     w_values = sweep_values(CFG["mortality"], "ma_window", 1)
 
-    from itertools import product
     param_combos = list(product(t_values, m_values, w_values))
 
-    Ntasks = len(tasks)
     Ndchoices = len(DEATH_CHOICES)
     Nyears = len(range(START_YEAR, END_YEAR + 1, STEP_YEARS))
-    Ndptos = len(conteos["DPTO_NOMBRE"].unique()) + 1  # include total_nacional
+    input_units = {unit for rows in inputs[0] for unit in rows["DPTO_NOMBRE"].unique()}
+    Ndptos = len(input_units) + 1
     # Build job list: one job per (task, parameter combo)
     jobs = []
     for (tfr_target, mort_impr, ma_win) in param_combos:
@@ -986,100 +845,33 @@ if __name__ == "__main__":
     total_steps = len(jobs) * steps_per_job
 
     PROCS = max(1, int(CFG.get("parallel", {}).get("processes", 1)))
+    if sys.platform == "win32":
+        PROCS = min(PROCS, 61)  # ProcessPoolExecutor's Windows wait-handle limit
     _GLOBAL_PBAR = tqdm(total=total_steps, desc="Projection jobs", unit="step", dynamic_ncols=True)
 
-    # Chunk size to reduce scheduler overhead
-    chunksize = max(1, len(jobs) // max(PROCS * 4, 1))
-
+    clean = CFG.get("maintenance", {}).get("clean_run", False)
     try:
-        if PROCS > 1 and len(jobs) > 1:
-            with mp.Pool(processes=min(PROCS, len(jobs))) as pool:
-                for res in pool.imap_unordered(_execute_task, jobs, chunksize=chunksize):
-                    _collect_results(res)
-                    if _GLOBAL_PBAR is not None:
+        with ProjectionOutput(PATHS["results_dir"], clean=clean) as output:
+            scenario_workers = min(PROCS, len(jobs))
+            department_workers = min(PROCS, len(input_units - {"total_nacional"}))
+            # Prefer independent scenarios when they can occupy most of the pool
+            # or when the geography offers fewer independent departments.
+            if scenario_workers > 1 and (2 * scenario_workers > PROCS or scenario_workers > department_workers):
+                with ProcessPoolExecutor(scenario_workers, initializer=_init_scenario_worker, initargs=(inputs,)) as pool:
+                    for result in _ordered_scenarios(pool, jobs, scenario_workers):
+                        output.append(result)
                         _GLOBAL_PBAR.update(steps_per_job)
-        else:
-            for job in jobs:
-                res = _execute_task(job)
-                _collect_results(res)
-                if _GLOBAL_PBAR is not None:
-                    _GLOBAL_PBAR.update(steps_per_job)
-    finally:
-        if _GLOBAL_PBAR is not None:
-            _GLOBAL_PBAR.close()
-        _GLOBAL_PBAR = None
-
-    pd.DataFrame.to_csv = original_to_csv
-
-    # Recheck output ownership after the workers finish, before removing or writing files.
-    try:
-        validate_config_paths(ROOT_DIR, CFG, PATHS, config_path=CONFIG_PATH)
-    except (OSError, ValueError) as exc:
-        raise SystemExit(f"{CONFIG_PATH}: {exc}") from None
-    if bool(CFG.get("maintenance", {}).get("clean_run", False)):
-        try:
-            if os.path.isdir(PATHS["results_dir"]):
-                shutil.rmtree(PATHS["results_dir"])
-                if os.getpid() == _MAIN_PID:
-                    print(f"[maintenance] Removed results_dir: {PATHS['results_dir']}")
-        except OSError as e:
-            if os.getpid() == _MAIN_PID:
-                print(f"[maintenance] Warning: failed to remove results_dir ({e}).")
-            raise SystemExit(1) from None
-    os.makedirs(PATHS["results_dir"], exist_ok=True)
-
-    if collected["lifetables"]:
-        df_lt = pd.concat(collected["lifetables"], ignore_index=True)
-        df_lt["age"] = pd.to_numeric(df_lt.get("age", np.nan), errors="coerce")
-        df_lt["n"]   = pd.to_numeric(df_lt.get("n",   np.nan), errors="coerce")
-        df_lt["qx"]  = pd.to_numeric(df_lt.get("qx",  np.nan), errors="coerce").fillna(0.0)
-
-        labels = []
-        for age, n_val, qx_val in zip(df_lt["age"], df_lt["n"], df_lt["qx"]):
+            else:
+                executor = ProcessPoolExecutor(department_workers) if department_workers > 1 else nullcontext(None)
+                with executor as pool:
+                    for job in jobs:
+                        output.append(_execute_task(job, inputs, department_pool=pool, workers=department_workers,
+                                                    progress=_GLOBAL_PBAR))
             try:
-                age_i = int(age)
-                n_i = int(n_val)
-                if qx_val >= 1.0 - 1e-9:
-                    labels.append(f"{age_i}+")
-                elif n_i <= 1:
-                    labels.append(f"{age_i}")
-                else:
-                    labels.append(f"{age_i}-{age_i + n_i - 1}")
-            except Exception:
-                labels.append(str(age) if pd.notna(age) else "NA")
-        df_lt["EDAD"] = labels
-        if "age" in df_lt.columns:
-            df_lt.drop(columns=["age"], inplace=True, errors="ignore")
-
-        cols_lt = ["DPTO_NOMBRE","death_choice","scenario","default_tfr_target","improvement_total","ma_window","year","Sex",
-                   "EDAD","n","mx","ax","qx","px","lx","dx","Lx","Tx","ex"]
-        df_lt = df_lt[[c for c in cols_lt if c in df_lt.columns]]
-        df_lt.to_csv(os.path.join(PATHS["results_dir"], "all_lifetables.csv"), index=False)
-        df_lt.to_parquet(os.path.join(PATHS["results_dir"], "all_lifetables.parquet"), index=False)
-
-    if collected["asfr"]:
-        df_asfr = pd.concat(collected["asfr"], ignore_index=True)
-        cols_asfr = ["DPTO_NOMBRE","death_choice","scenario","default_tfr_target","improvement_total","ma_window","year",
-                     "Sex","EDAD","population","births","asfr"]
-        df_asfr = df_asfr[[c for c in cols_asfr if c in df_asfr.columns]]
-        df_asfr.to_csv(os.path.join(PATHS["results_dir"], "all_asfr.csv"), index=False)
-        df_asfr.to_parquet(os.path.join(PATHS["results_dir"], "all_asfr.parquet"), index=False)
-
-    if collected["projections"]:
-        df_proj = pd.concat(collected["projections"], ignore_index=True)
-        df_proj = df_proj.rename(columns={"VALOR_corrected": "population"})
-        cols_proj = ["DPTO_NOMBRE","death_choice","scenario","default_tfr_target","improvement_total","ma_window",
-                     "year","Sex","EDAD","population"]
-        df_proj = df_proj[[c for c in cols_proj if c in df_proj.columns]]
-        df_proj.to_csv(os.path.join(PATHS["results_dir"], "all_projections.csv"), index=False)
-        df_proj.to_parquet(os.path.join(PATHS["results_dir"], "all_projections.parquet"), index=False)
-
-    if collected["leslie"]:
-        df_leslie = pd.concat(collected["leslie"], ignore_index=True)
-        cols_les = ["DPTO_NOMBRE","death_choice","scenario","default_tfr_target","improvement_total","ma_window",
-                    "year","row_EDAD","col_EDAD","matrix_type","value"]
-        df_leslie = df_leslie[[c for c in cols_les if c in df_leslie.columns]]
-        df_leslie.to_csv(os.path.join(PATHS["results_dir"], "all_leslie_matrices.csv"), index=False)
-        df_leslie.to_parquet(os.path.join(PATHS["results_dir"], "all_leslie_matrices.parquet"), index=False)
+                output.publish(lambda: validate_config_paths(ROOT_DIR, CFG, PATHS, config_path=CONFIG_PATH))
+            except (OSError, ValueError) as exc:
+                raise SystemExit(f"{CONFIG_PATH}: {exc}") from None
+    finally:
+        _GLOBAL_PBAR.close()
 
     print(f"[output] Combined results saved in {PATHS['results_dir']}")
