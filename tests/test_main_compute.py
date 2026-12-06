@@ -6,11 +6,16 @@ Author: Test Suite
 Date: October 20, 2025
 """
 
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
 import pytest
 import numpy as np
 import pandas as pd
-import os
-import tempfile
 
 
 # Replicate the helper functions for testing
@@ -318,7 +323,50 @@ class TestReproducibility:
 
 class TestMortalityIntegration:
     """Integration tests for mortality calculations."""
-    
+
+    def test_department_retains_its_last_observed_survival(self, tmp_path):
+        import pyreadr
+
+        # Run the CLI with its own config, input and results directories.
+        src = Path(__file__).resolve().parents[1] / "src"
+        script_dir = tmp_path / "src"
+        script_dir.mkdir()
+        for module in src.glob("*.py"):
+            shutil.copyfile(module, script_dir / module.name)
+        (tmp_path / "config.yaml").write_text(
+            "projections:\n  end_year: 2019\n  death_choices: [censo_2018]\n"
+            "mortality:\n  improvement_total: 0\n"
+            "runs:\n  no_draws_tasks: [{sample_type: mid, distribution: null, label: mid}]\n"
+        )
+
+        rows = []
+        infant_deaths = {"A": 10.0, "B": 100.0}
+        for department, count in infant_deaths.items():
+            for sex in (1, 2):
+                for age in ("0", "25", "90+"):
+                    rows.append((department, sex, age, "poblacion_total", "censo_2018", 1000.0))
+                    deaths = count if age == "0" else 1.0
+                    rows.append((department, sex, age, "defunciones", "censo_2018", deaths))
+                rows.append((department, sex, "25", "nacimientos", "EEVV", 20.0))
+        counts = pd.DataFrame(rows, columns=["DPTO_NOMBRE", "SEXO", "EDAD", "VARIABLE", "FUENTE", "VALOR"])
+        counts["ANO"] = 2018
+        counts["DPTO_CODIGO"] = counts["DPTO_NOMBRE"]
+        counts["OMISION"] = np.nan
+        (tmp_path / "data").mkdir()
+        pyreadr.write_rds(str(tmp_path / "data" / "conteos.rds"), counts)
+
+        subprocess.run([sys.executable, str(script_dir / "main_compute.py")], cwd=tmp_path, check=True)
+        results = tmp_path / "results"
+        life_tables = pd.read_parquet(results / "all_lifetables.parquet")
+        projections = pd.read_parquet(results / "all_projections.parquet")
+        for department, count in infant_deaths.items():
+            infant = life_tables.query("DPTO_NOMBRE == @department and Sex == 'F' and EDAD == '0'").iloc[0]
+            assert infant.mx == pytest.approx(count / 1000)
+            female = projections.query("DPTO_NOMBRE == @department and Sex == 'F'")
+            newborns = female.query("year == 2019 and EDAD == '0'").population.unique().item()
+            yearlings = female.query("year == 2020 and EDAD == '1'").population.unique().item()
+            assert yearlings == pytest.approx(newborns * infant.px)
+
     def test_mortality_factor_scales_death_rates_correctly(self):
         """Mortality factor should correctly scale death rates."""
         # Baseline death rate

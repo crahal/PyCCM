@@ -4,237 +4,54 @@ This guide provides **immediately actionable** code snippets to enhance the demo
 
 ---
 
-## ⚠️ CRITICAL ISSUE: Uniform Age 0-4 Distribution (Identified Oct 2025)
+## Estimating population at ages 0–4
 
-### Problem
-When unabridging **population data** with only aggregated `0-4` age group, the function produces **near-uniform weights** (~20% per age) instead of using actual demographic patterns:
-
-```python
-# Current output for population:
-Age 0: 20.10%  ← Should be lower or higher depending on mortality/census timing
-Age 1: 20.01%  ← Near-uniform (unrealistic for census data)
-Age 2: 19.99%
-Age 3: 19.97%
-Age 4: 19.95%
-
-# Compare to deaths (which work correctly):
-Age 0: 30.19%  ← Highest (infant mortality)
-Age 1: 24.97%
-Age 2: 19.80%
-Age 3: 14.82%
-Age 4: 10.21%  ← Lowest (realistic declining pattern)
-```
-
-### Root Cause
-`unabridge_df()` doesn't accept actual life table values—it always uses hardcoded generic survivorship that produces nearly equal nLx values.
-
-### Immediate Workaround (Until Fixed)
+Pass census population and deaths together to `unabridge_df`. Keep the original
+age bands. The abridger matches the records on all series keys except
+`VARIABLE`. It estimates a death rate for each reported band and assumes a
+constant force of mortality within that band. In the example below, the census
+reports total deaths for ages 0–1 and 2–4. The projection pipeline calls
+`unabridge_all`, which uses the same method.
 
 ```python
-def post_correct_age_0_4_population(unabridged_pop_df, lifetable):
-    """
-    Manually re-weight ages 0-4 using actual life table after initial unabridging.
-    
-    Parameters:
-    - unabridged_pop_df: Output from unabridge_df() with uniform 0-4 distribution
-    - lifetable: pandas DataFrame with 'lx' column and age index 0-5
-    """
-    from abridger import nLx_1year, weights_from_nLx
-    
-    # Extract lx values from your computed life table
-    lx_dict = {i: lifetable.loc[i, 'lx'] / lifetable.loc[0, 'lx'] 
-               for i in range(6)}
-    
-    # Compute proper nLx weights
-    nLx_dict = nLx_1year(lx_dict, a0=0.10)
-    proper_weights = weights_from_nLx(nLx_dict, [0, 1, 2, 3, 4])
-    
-    # Get current (incorrect) total for ages 0-4
-    mask_0_4 = unabridged_pop_df['EDAD'].isin(['0', '1', '2', '3', '4'])
-    total_0_4 = unabridged_pop_df.loc[mask_0_4, 'VALOR'].sum()
-    
-    # Re-distribute using proper weights
-    for age, weight in zip(['0', '1', '2', '3', '4'], proper_weights):
-        unabridged_pop_df.loc[unabridged_pop_df['EDAD'] == age, 'VALOR'] = total_0_4 * weight
-    
-    return unabridged_pop_df
+import numpy as np
 
-# Usage example:
-df_pop_1yr = unabridge_df(df_pop_f, ...)  # Gets uniform distribution
-lt_female = make_lifetable(...)  # Your life table from deaths
-df_pop_1yr_corrected = post_correct_age_0_4_population(df_pop_1yr, lt_female)
+from abridger import unabridge_df
+from data_loaders import load_all_data
+
+counts = load_all_data("data")["conteos"]
+census = counts.loc[
+    counts["DPTO_NOMBRE"].eq("BOLIVAR")
+    & counts["ANO"].eq(2018)
+    & counts["SEXO"].eq(2)
+    & counts["FUENTE"].eq("censo_2018")
+    & counts["VARIABLE"].isin(["poblacion_total", "defunciones"])
+]
+single_year = unabridge_df(census, value_col="VALOR")
+population = single_year.loc[single_year["VARIABLE"].eq("poblacion_total")]
+under_five = population.loc[population["EDAD"].isin(["0", "1", "2", "3", "4"])]
+assert np.isclose(under_five["VALOR"].sum(), 78_847)
 ```
 
-### Proper Fix (Needs Implementation)
+For Bolívar females in 2018 this gives about 15,926 at age zero and 15,698
+at age four. The 78,847 total comes directly from the census. The single-year
+death estimates also sum to the reported 266 deaths at ages 0–1 and 34 at
+ages 2–4.
 
-Modify `unabridge_df()` to accept and use actual life tables:
+If you already have a life table for this population, supply it directly.
+A single-year table from `make_lifetable` has an `age` index and a column
+`Lx` giving person-years lived. You can also provide `age` as a column, or
+supply survivorship `lx` at birthdays 0 through 5. Use one population
+series per call with `life_table`.
 
 ```python
-def unabridge_df(df: pd.DataFrame,
-                 series_keys: Iterable[str] = SERIES_KEYS_DEFAULT,
-                 value_col: str = "VALOR_corrected",
-                 ridge: float = 1e-6,
-                 lifetable: Optional[pd.DataFrame] = None) -> pd.DataFrame:  # NEW PARAMETER
-    """
-    If lifetable provided, extract lx values and pass to _apply_infant_adjustment.
-    Otherwise fallback to generic defaults.
-    """
-    # ... existing code ...
-    
-    if lifetable is not None:
-        # Extract lx values from lifetable
-        lx_dict = {i: lifetable.loc[i, 'lx'] / lifetable.loc[0, 'lx'] 
-                   for i in range(6) if i in lifetable.index}
-    else:
-        lx_dict = None  # Will use defaults
-    
-    # Pass to _apply_infant_adjustment
-    cons = _apply_infant_adjustment(cons, variable=variable, lx=lx_dict)
+population_counts = census.loc[census["VARIABLE"].eq("poblacion_total")]
+single_year = unabridge_df(population_counts, value_col="VALOR", life_table=life_table)
 ```
 
-**Status:** GitHub issue created. See `.github_issue_infant_adjustment.md` for full details.
-
----
-
-## Priority 1: Use Real Life Tables (HIGH IMPACT 🔴)
-
-### Problem
-```python
-# Current: Hardcoded values
-l1 = 0.96  # 4% infant mortality (too high for Colombia 2020s)
-annual_q = 0.001  # Unrealistic constant mortality ages 1-5
-```
-
-### Solution: Load Empirical Life Tables
-
-**Option A: Use UN World Population Prospects (WPP) Data**
-
-```python
-import pandas as pd
-from pathlib import Path
-
-def load_lifetable_from_un_wpp(sex: str, year: int, country: str = "Colombia") -> Dict[int, float]:
-    """
-    Load life table from UN World Population Prospects CSV export.
-    
-    Download from: https://population.un.org/wpp/Download/Standard/Mortality/
-    File: Life tables by age (lx values)
-    """
-    # Path to your downloaded UN WPP data
-    lt_file = Path("data/UN_WPP_lifetables.csv")
-    
-    df = pd.read_csv(lt_file)
-    df_filtered = df[
-        (df["Location"] == country) &
-        (df["Sex"] == sex.capitalize()) &
-        (df["Time"] == year)
-    ]
-    
-    if df_filtered.empty:
-        # Fallback to nearest year
-        nearest_year = df[df["Location"] == country]["Time"].unique()
-        nearest_year = min(nearest_year, key=lambda y: abs(y - year))
-        df_filtered = df[
-            (df["Location"] == country) &
-            (df["Sex"] == sex.capitalize()) &
-            (df["Time"] == nearest_year)
-        ]
-    
-    # Extract lx values for ages 0-5
-    lx_dict = {}
-    for age in range(6):
-        lx_dict[age] = df_filtered[df_filtered["Age"] == age]["lx"].values[0] / 100000
-    
-    return lx_dict
-
-# Update default_survivorship_0_to_5()
-def default_survivorship_0_to_5(sex: str = "Total", year: int = 2020) -> Dict[int, float]:
-    """
-    Load empirical survivorship for Colombia from UN data.
-    Fallback to hardcoded values if data unavailable.
-    """
-    try:
-        return load_lifetable_from_un_wpp(sex, year)
-    except Exception as e:
-        import logging
-        logging.warning(f"Could not load life table: {e}. Using default values.")
-        # Original hardcoded fallback
-        l0 = 1.00
-        l1 = 0.96
-        annual_q = 0.001
-        l2 = l1 * (1 - annual_q)
-        l3 = l2 * (1 - annual_q)
-        l4 = l3 * (1 - annual_q)
-        l5 = l4 * (1 - annual_q)
-        return {0:l0, 1:l1, 2:l2, 3:l3, 4:l4, 5:l5}
-```
-
-**Option B: Use Colombian DANE Statistics**
-
-```python
-def load_lifetable_from_dane(dept_code: str, sex: str, year: int) -> Dict[int, float]:
-    """
-    Load department-specific life table from DANE (Colombia's statistics agency).
-    
-    DANE publishes life tables by department:
-    https://www.dane.gov.co/index.php/estadisticas-por-tema/demografia-y-poblacion/proyecciones-de-poblacion
-    """
-    # Path to DANE life table data (you'd need to download/organize)
-    dane_file = Path(f"data/DANE_lifetables/dept_{dept_code}_{sex}_{year}.csv")
-    
-    if not dane_file.exists():
-        # Fallback to national level
-        dane_file = Path(f"data/DANE_lifetables/national_{sex}_{year}.csv")
-    
-    df = pd.read_csv(dane_file)
-    
-    lx_dict = {}
-    for age in range(6):
-        lx_dict[age] = df.loc[df["edad"] == age, "lx"].values[0]
-    
-    return lx_dict
-```
-
-**Option C: Simple Interpolation from Published Tables**
-
-If you don't have data files, use published summary statistics:
-
-```python
-def estimate_lifetable_from_e0_and_imr(e0: float, imr: float) -> Dict[int, float]:
-    """
-    Estimate lx values from life expectancy at birth (e0) and infant mortality rate (IMR).
-    Uses Coale-Demeny West model life tables (standard in demography).
-    
-    Parameters
-    ----------
-    e0 : Life expectancy at birth (years). Colombia 2020: ~77
-    imr : Infant mortality rate (per 1000 live births). Colombia 2020: ~13
-    
-    Returns
-    -------
-    Dict mapping age to lx (survivorship)
-    """
-    # Survival to age 1
-    l0 = 1.0
-    l1 = 1.0 - (imr / 1000)
-    
-    # Estimate child mortality from e0 (Coale-Demeny relationship)
-    # For e0 = 77, 1q1 ≈ 0.001 (very low child mortality)
-    q1_to_5 = max(0.0005, 0.01 - (e0 - 50) * 0.0002)  # Rough approximation
-    
-    # Annual survival probability ages 1-5
-    annual_p = (1 - q1_to_5) ** 0.25
-    
-    lx_dict = {0: l0, 1: l1}
-    for age in range(2, 6):
-        lx_dict[age] = lx_dict[age - 1] * annual_p
-    
-    return lx_dict
-
-# Example usage for Colombia
-colombia_lx = estimate_lifetable_from_e0_and_imr(e0=77.0, imr=13.0)
-# Result: {0: 1.0, 1: 0.987, 2: 0.985, 3: 0.983, 4: 0.981, 5: 0.979}
-```
+If matching death counts are insufficient and no life table is supplied, PyCCM
+uses its illustrative survivorship schedule. Both methods allocate the reported
+under-five population across its constituent ages.
 
 ---
 
@@ -596,7 +413,7 @@ result = unabridge_df_with_validation(
 
 | Priority | Effort | Impact | Improvement Area |
 |----------|--------|--------|------------------|
-| 1. Real life tables | Medium | High | Infant ages (0-4) accuracy |
+| 1. Under-five life tables | Implemented | High | Population split at ages 0–4 |
 | 2. Calibrated ratios | Low | High | Elderly ages (70+) realism |
 | 3. Plausibility checks | Low | Medium | Error detection |
 | 4. Extend to births/deaths | Low | Medium | Vital events accuracy |

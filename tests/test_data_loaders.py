@@ -6,10 +6,7 @@ import pytest
 import pandas as pd
 import numpy as np
 import yaml
-from unittest.mock import patch, MagicMock
-
-# Mock pyreadr before importing data_loaders
-sys.modules['pyreadr'] = MagicMock()
+from unittest.mock import patch
 
 # Add src to path
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))

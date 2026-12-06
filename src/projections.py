@@ -128,7 +128,9 @@ def make_projections(
 
 
     Notes:
-      - Fertility columns begin at fert_start_idx and span len(asfr_2018).
+      - Age-specific fertility rates apply to the matching female age groups.
+        For rates with an unnamed default RangeIndex, fert_start_idx gives the
+        first matrix column in the historical positional input format.
       - Survival is derived from life tables with optional trend improvements.
     """
     k = n + 1
@@ -151,11 +153,11 @@ def make_projections(
 
 
 
+    base_ages = lt_2018_F_t.get("age", lt_2018_F_t.index).to_numpy(dtype=int)
     if "n" in lt_2018_F_t.columns:
         step = float(lt_2018_F_t["n"].iloc[0])
     else:
-        age_idx = np.asarray(lt_2018_F_t.index, dtype=float)
-        step = float(age_idx[1] - age_idx[0])
+        step = float(base_ages[1] - base_ages[0])
     step_int = int(round(step))
 
 
@@ -200,7 +202,7 @@ def make_projections(
 
     if hasattr(asfr_2018, "columns"):
         asfr_series = asfr_2018["asfr"]
-        asfr_index = asfr_2018.index
+        asfr_index = asfr_2018.get("EDAD", asfr_2018.index)
     else:
         asfr_series = asfr_2018
         asfr_index = asfr_2018.index
@@ -217,11 +219,18 @@ def make_projections(
 
 
 
-    fert_ages = [lower_age(a) for a in asfr_index]
-    n_fert = len(fert_ages)
-    fert_cols = [fert_start_idx + j for j in range(n_fert)]
-    if fert_cols[-1] >= k:
-        raise ValueError("Fertility columns exceed matrix dimension.")
+    if (isinstance(asfr_index, pd.RangeIndex) and asfr_index.name is None
+            and asfr_index.start == 0 and asfr_index.step == 1):
+        fert_cols = np.arange(fert_start_idx, fert_start_idx + len(asfr_series))
+        if fert_start_idx < 0 or fert_start_idx + len(asfr_series) > k:
+            raise ValueError("Fertility columns exceed matrix dimension.")
+    else:
+        fert_ages = pd.Index([lower_age(label) for label in asfr_index])
+        if not fert_ages.is_unique:
+            raise ValueError("Fertility ages must be unique.")
+        fert_cols = pd.Index(base_ages).get_indexer(fert_ages)
+        if (fert_cols < 0).any():
+            raise ValueError(f"Fertility ages absent from life table: {fert_ages[fert_cols < 0].tolist()}")
     births_per_woman = step * asfr_series.to_numpy(dtype=float)
 
 
@@ -288,17 +297,6 @@ def make_projections(
         n_next_M = (L_MM @ n_proj_M[-1]) + (net_M / 2.0) + (L_MF @ n_proj_F[-1])
         n_proj_F.append(n_next_F)
         n_proj_M.append(n_next_M)
-
-
-
-
-    try:
-        base_ages = lt_2018_F_t.index.astype(int).to_numpy()
-    except Exception:
-        if "age" in lt_2018_F_t.columns:
-            base_ages = lt_2018_F_t["age"].astype(int).to_numpy()
-        else:
-            raise
 
 
 

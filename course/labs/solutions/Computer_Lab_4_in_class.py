@@ -30,7 +30,7 @@ from abridger import unabridge_df
 from fertility import compute_asfr, get_target_params
 from mortality import make_lifetable
 from migration import create_migration_frame
-from helpers import _collapse_defunciones_01_24_to_04, _tfr_from_asfr_df, _smooth_tfr
+from helpers import _tfr_from_asfr_df, _smooth_tfr
 
 
 # Path to the data file
@@ -83,22 +83,13 @@ print("\n" + "="*60)
 print("Section 1.3: Unabridging to Single-Year Age Groups")
 print("="*60)
 
-# Fix infant deaths (collapse 0-1 and 2-4 into 0-4)
-df_deaths_f_fixed = _collapse_defunciones_01_24_to_04(df_deaths_f)
-
-# Unabridge population (5-year → 1-year)
-df_pop_f_1yr = unabridge_df(
-    df_pop_f,
-    series_keys=['DPTO_NOMBRE', 'ANO', 'SEXO', 'VARIABLE', 'FUENTE'],
+# Keep the census death bands so PyCCM can estimate the population split at ages 0–4.
+census_f_1yr = unabridge_df(
+    pd.concat([df_pop_f, df_deaths_f], ignore_index=True),
     value_col='VALOR'
 )
-
-# Unabridge deaths (5-year → 1-year)
-df_deaths_f_1yr = unabridge_df(
-    df_deaths_f_fixed,
-    series_keys=['DPTO_NOMBRE', 'ANO', 'SEXO', 'VARIABLE', 'FUENTE'],
-    value_col='VALOR'
-)
+df_pop_f_1yr = census_f_1yr[census_f_1yr['VARIABLE'] == 'poblacion_total'].copy()
+df_deaths_f_1yr = census_f_1yr[census_f_1yr['VARIABLE'] == 'defunciones'].copy()
 
 # Unabridge births (5-year → 1-year)
 df_births_f_1yr = unabridge_df(
@@ -385,22 +376,13 @@ df_pop_m = df_male[(df_male['VARIABLE'] == 'poblacion_total') &
 df_deaths_m = df_male[(df_male['VARIABLE'] == 'defunciones') & 
                       (df_male['FUENTE'] == f'censo_{year}')].copy()
 
-# Unabridge male data
-df_deaths_m_fixed = _collapse_defunciones_01_24_to_04(df_deaths_m)
-
-df_pop_m_1yr = unabridge_df(
-    df_pop_m,
-    series_keys=['DPTO_NOMBRE', 'ANO', 'SEXO', 'VARIABLE', 'FUENTE'],
-    value_col='VALOR',
-    ridge=1e-6
+# Use the male census death bands to estimate the male population split.
+census_m_1yr = unabridge_df(
+    pd.concat([df_pop_m, df_deaths_m], ignore_index=True),
+    value_col='VALOR'
 )
-
-df_deaths_m_1yr = unabridge_df(
-    df_deaths_m_fixed,
-    series_keys=['DPTO_NOMBRE', 'ANO', 'SEXO', 'VARIABLE', 'FUENTE'],
-    value_col='VALOR',
-    ridge=1e-6
-)
+df_pop_m_1yr = census_m_1yr[census_m_1yr['VARIABLE'] == 'poblacion_total'].copy()
+df_deaths_m_1yr = census_m_1yr[census_m_1yr['VARIABLE'] == 'defunciones'].copy()
 
 # Build male life table
 pop_m_by_age = df_pop_m_1yr.groupby('EDAD')['VALOR'].sum()

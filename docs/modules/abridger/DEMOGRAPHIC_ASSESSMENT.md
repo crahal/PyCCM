@@ -18,7 +18,7 @@ The `abridger.py` module implements **age disaggregation** (unabridging) for dem
 5. Different patterns for population vs mortality (demographically aware)
 
 ###  Areas for Improvement
-1. Hardcoded life table parameters (not region/period-specific)
+1. Population series with insufficient mortality data depend on a supplied life table or the illustrative fallback
 2. Geometric weights could be calibrated to empirical data
 3. Missing validation of demographic plausibility
 4. No consideration of age heaping patterns
@@ -30,150 +30,36 @@ The `abridger.py` module implements **age disaggregation** (unabridging) for dem
 
 ## 1. Infant Mortality Adjustment (Ages 0-4)
 
-### What It Does
-```python
-def default_survivorship_0_to_5() -> Dict[int, float]:
-    l0 = 1.00
-    l1 = 0.96      # ~4% infant mortality
-    annual_q = 0.001  # low mortality ages 1-5
-```
+### Population estimates at ages 0–4
 
-### Demographic Evaluation
+The projection baseline may report only the combined population aged 0–4. A
+period life table provides an estimate of the share at each age. If the
+reported total is `P`, the estimate at age `x` is
+`P × Lx / sum(L0, L1, L2, L3, L4)`. Here `Lx` is the person-years lived
+between birthdays `x` and `x + 1`. The estimates can be close together when
+survival is high across these ages. Changes in the size of recent birth
+cohorts can also affect the observed age distribution.
 
-####  **Correct Approach:**
-- Uses **nLx person-years lived** from life tables
-- Applies **infant separation factor a₀ = 0.10** (reasonable for low-mortality populations)
-- Recognizes that infant deaths are concentrated in early months (not uniform over first year)
+The abridger estimates these weights when grouped population and deaths are
+available for the same series. It matches every series key except
+`VARIABLE`, including department, sex, year and source in the projection
+pipeline. To estimate a death rate, the abridger first divides unresolved
+population evenly among the ages in its reported band. It then divides
+the deaths in each band by that band's exposure and assumes a constant
+force of mortality across those ages. The paired census death bands
+`0-1` and `2-4` cover ages 0 and 1, and ages 2 through 4, respectively.
+A separately reported age-zero count is preserved when allocating
+the remaining population across ages 1–4. A supplied life table can also
+provide the weights for one population series. The illustrative schedule
+remains the fallback for insufficient data.
+[Under-five population example](DEMOGRAPHIC_IMPROVEMENTS_QUICKSTART.md)
 
-####  **Issues:**
+### Single-year death counts
 
-**Issue 1: Hardcoded Mortality Rates**
-```
-Current: 4% infant mortality (IMR ≈ 40 per 1000)
-Reality: Colombia 2020s IMR ≈ 12-14 per 1000 (much lower)
-```
-**Impact:** Overestimates infant deaths, underestimates age 0 population.
-
-**Recommendation:**
-```python
-def load_lifetable_by_context(dept: str, sex: str, year: int) -> Dict[int, float]:
-    """
-    Load empirical life table from external source (HMD, DANE, etc.)
-    Fallback to regional/national average if dept-specific unavailable.
-    """
-    # Priority 1: Department-sex-year specific
-    # Priority 2: National-sex-year
-    # Priority 3: Regional average
-    # Priority 4: Default (current hardcoded values)
-```
-
-**Issue 2: Infant Separation Factor (a₀)**
-```
-Current: a₀ = 0.10 (universal)
-Reality: Varies by mortality level
-  - Low mortality (IMR < 20): a₀ ≈ 0.07-0.10
-  - High mortality (IMR > 50): a₀ ≈ 0.15-0.30
-```
-
-**Recommendation:**
-```python
-def estimate_a0_from_mortality(infant_mortality_rate: float) -> float:
-    """
-    Coale-Demeny estimation of a₀ from IMR.
-    Based on empirical relationship between IMR and infant death timing.
-    """
-    if infant_mortality_rate < 20:
-        return 0.07 + 0.001 * infant_mortality_rate  # Low mortality
-    elif infant_mortality_rate < 50:
-        return 0.10 + 0.003 * (infant_mortality_rate - 20)
-    else:
-        return 0.20 + 0.002 * (infant_mortality_rate - 50)
-```
-
-**Issue 3: Only Applies to `poblacion_total`**
-```python
-if variable != "poblacion_total":
-    return constraints
-```
-
-**Question:** Should births and deaths also use life table weights?
-- **Births:** Yes! Birth timing within year matters (seasonality)
-- **Deaths:** Definitely! Death rates vary dramatically within 0-4
-  - Age 0 deaths >> Age 1-4 deaths
-  - Current approach treats all ages equally (wrong)
-
-**Recommendation:**
-```python
-if variable in ["poblacion_total", "nacimientos", "defunciones"]:
-    # Use life table weights for all demographic variables
-    # Different weights for stocks (population) vs flows (births/deaths)
-```
-
-### **CRITICAL LIMITATION IDENTIFIED (October 2025)**
-
-####  **Issue: Near-Uniform Distribution for Ages 0-4 Population**
-
-**Observed Behavior:**
-When unabridging population data with only aggregated `0-4` age group (no separate age 0), the function produces **near-uniform weights** (~20% per age):
-
-```python
-# Actual output for BOLIVAR 2018 Female Population
-Age 0: 15,847.2  (20.10%)
-Age 1: 15,773.6  (20.01%)
-Age 2: 15,757.8  (19.99%)
-Age 3: 15,742.1  (19.97%)
-Age 4: 15,726.3  (19.95%)
-```
-
-**Why This Happens:**
-The generic survivorship values (`l1 = 0.96`, `annual_q = 0.001`) produce person-years lived (nLx) that are nearly identical:
-```
-nLx_0: 0.9640
-nLx_1: 0.9595
-nLx_2: 0.9586
-nLx_3: 0.9576
-nLx_4: 0.9566
-```
-
-**Comparison to Deaths (Which Work Correctly):**
-Deaths show the **correct declining pattern** because original data has separate `0-1` and `2-4` categories:
-```python
-Age 0: 90.59   ← Highest (infant mortality)
-Age 1: 74.91
-Age 2: 59.41
-Age 3: 44.46
-Age 4: 30.62   ← Lowest (realistic pattern)
-```
-
-**Impact:**
-- Population projections starting from unabridged data have incorrect initial age structure
-- Infant survival ratios slightly biased
-- Birth estimates from age 0 population may be inaccurate
-- Compounds over multi-year projections
-
-**Root Cause:**
-No mechanism exists to pass actual life table values to `_apply_infant_adjustment()`. The function signature:
-```python
-def _apply_infant_adjustment(constraints, variable: str, lx=None, a0=0.10)
-```
-accepts `lx` parameter but `unabridge_df()` never passes it, always using generic defaults.
-
-**Solution Required:**
-1. Modify `unabridge_df()` to accept optional life table
-2. Extract `lx` values from passed life table
-3. Pass actual `lx` to `_apply_infant_adjustment()`
-4. Fallback to generic values only when no life table available
-
-**Workaround (Current):**
-Users needing accurate age 0-4 splits must:
-1. Unabridge with current function (gets uniform distribution)
-2. Build life table from unabridged deaths + population
-3. Manually recompute nLx from life table
-4. Re-weight ages 0-4 using actual nLx
-5. Renormalize to preserve total
-
-**Status:** GitHub Issue created (October 2025)  
-**Priority:** Medium-High (affects all population projections from aggregated 0-4 data)
+For the death counts used downstream, the abridger fits a smooth single-year
+age profile and rescales the nonnegative estimates within each reported
+under-five band. Adding the single-year estimates for a band therefore
+recovers the original death count, even when the fit reached zero at an age.
 
 ---
 
@@ -613,15 +499,8 @@ def fit_brass_logit_mortality(ages: List[int], deaths: np.ndarray) -> np.ndarray
 
 ### 🔴 High Priority (Demographic Correctness)
 
-1. **[CRITICAL] Fix uniform age 0-4 distribution for population** ⚠️ NEW ISSUE (Oct 2025)
-   - Impact: Correct initial population age structure, improve projection accuracy
-   - Effort: Medium (modify unabridge_df to accept and use actual life tables)
-   - Solution: Add life_table parameter to unabridge_df, pass real lx values to _apply_infant_adjustment
-   - GitHub Issue: See `.github_issue_infant_adjustment.md`
-
-2. **Replace hardcoded life tables** with region/period-specific empirical data
-   - Impact: Correct infant distribution, improve ages 0-4
-   - Effort: Medium (need data infrastructure)
+1. **Supply a local life table when matching death counts are incomplete**
+   - The abridger accepts a table for the population series through `life_table`. [GitHub issue #23](https://github.com/crahal/PyCCM/issues/23)
 
 2. **Calibrate geometric ratios** to empirical census data
    - Impact: Better tail estimates for ages 70+
@@ -674,7 +553,7 @@ def fit_brass_logit_mortality(ages: List[int], deaths: np.ndarray) -> np.ndarray
 - Code is well-structured
 
 ### Critical Gaps 
-- **Lacks demographic calibration** (hardcoded parameters)
+- Population series with incomplete mortality data may still depend on illustrative weights.
 - **No validation** of demographic plausibility
 - **Generic smoothing** doesn't use domain knowledge
 - **Age heaping** not addressed

@@ -173,6 +173,31 @@ class TestFormatAgeLabelsFromLifetableIndex:
 
 class TestMakeProjections:
     """Test Leslie matrix construction and population projection."""
+
+    @pytest.mark.parametrize(
+        "step, labels, maternal_ages",
+        [
+            (1, ["29", "15"], [29, 15]),
+            (5, ["25-29", "15-19"], [25, 15]),
+            (5, None, [10, 15]),  # Historical positional ASFR input
+        ],
+    )
+    def test_births_use_population_at_maternal_age(self, step, labels, maternal_ages):
+        ages = np.arange(0, 51, step)
+        # Unit survivorship and zero migration isolate fertility.
+        life = pd.DataFrame({"lx": 100000, "ex": 10, "n": step}, index=ages)
+        female_pop = (ages + 1) * 100
+        zeros = np.zeros(len(ages))
+        rates = pd.Series([0.1, 0.2], index=labels)
+        _, male_births, female_births, males, females, _ = make_projections(
+            zeros, zeros, len(ages) - 1, 1, 2, 1, 1, life, life,
+            female_pop, zeros, rates, 100000, 2018, "Test", "EEVV",
+        )
+        expected_row = np.zeros(len(ages))
+        expected_row[np.searchsorted(ages, maternal_ages)] = 0.5 * step * rates.to_numpy()
+        for matrix, population in ((female_births, females), (male_births, males)):
+            np.testing.assert_allclose(matrix[0], expected_row)
+            assert population["VALOR_corrected"].iloc[0] == pytest.approx(expected_row @ female_pop)
     
     @pytest.fixture
     def minimal_lifetable(self):

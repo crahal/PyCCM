@@ -1,87 +1,20 @@
 # Known Issues and Limitations - PyCCM
 
-**Last Updated:** October 31, 2025
+**Last Updated:** December 6, 2026
 
 This document tracks known limitations and issues in the PyCCM library that users should be aware of.
 
 ---
 
-## 🔴 Critical Issues
-
-### Issue #1: Population Age 0-4 Unabridging Produces Uniform Distribution
-
-**Module:** `src/abridger.py`  
-**Function:** `unabridge_df()`, `_apply_infant_adjustment()`  
-**Severity:** Medium-High  
-**Discovered:** October 31, 2025  
-**Status:** Open
-
-#### Description
-When unabridging population data with only an aggregated `0-4` age group (no separate age 0), the function produces near-uniform weights (~20% per age) instead of using demographically realistic age patterns based on actual mortality.
-
-#### Evidence
-```python
-# Observed for BOLIVAR 2018 Female Population
-Age 0: 15,847.2  (20.10%)
-Age 1: 15,773.6  (20.01%)
-Age 2: 15,757.8  (19.99%)
-Age 3: 15,742.1  (19.97%)
-Age 4: 15,726.3  (19.95%)
-
-# Compare to deaths (which work correctly):
-Age 0: 90.59   (30.19%)  ← Correctly higher
-Age 1: 74.91   (24.97%)
-Age 2: 59.41   (19.80%)
-Age 3: 44.46   (14.82%)
-Age 4: 30.62   (10.21%)  ← Correctly lower
-```
-
-#### Root Cause
-- `_apply_infant_adjustment()` uses hardcoded generic survivorship values (`l1 = 0.96`, `annual_q = 0.001`)
-- These produce nearly equal person-years lived (nLx) across ages 0-4
-- No mechanism exists to pass actual life table values to `unabridge_df()`
-- Deaths work correctly because original data has separate `0-1` and `2-4` categories
-
-#### Impact
-- Population projections starting from unabridged data have slightly incorrect initial age structure
-- Infant survival ratios computed from unabridged population are less accurate
-- Birth estimates derived from age 0 population may be biased
-- Effect compounds over multi-year projections
-
-#### Workaround
-See `docs/modules/abridger/DEMOGRAPHIC_IMPROVEMENTS_QUICKSTART.md` for function `post_correct_age_0_4_population()` that manually re-weights using actual life tables.
-
-#### Proposed Solution
-1. Add `lifetable: Optional[pd.DataFrame]` parameter to `unabridge_df()`
-2. Extract `lx` values from provided life table
-3. Pass actual `lx` to `_apply_infant_adjustment()`
-4. Fallback to generic values only when no life table available
-
-#### References
-- Full analysis: `.github_issue_infant_adjustment.md`
-- Documentation: `docs/modules/abridger/DEMOGRAPHIC_ASSESSMENT.md` (lines 110-180)
-- Quickstart fix: `docs/modules/abridger/DEMOGRAPHIC_IMPROVEMENTS_QUICKSTART.md` (lines 7-95)
-
----
-
 ## 🟡 Medium Priority Issues
 
-### Issue #2: Hardcoded Life Table Parameters
+### Issue #2. Generic fallback for missing under-five mortality data
 
-**Module:** `src/abridger.py`  
-**Function:** `default_survivorship_0_to_5()`  
-**Severity:** Medium  
-**Status:** Open
-
-#### Description
-The default survivorship values assume 4% infant mortality (IMR ≈ 40 per 1000), which is too high for Colombia in 2020s (actual IMR ≈ 12-14 per 1000).
-
-#### Impact
-- Overestimates infant deaths
-- Can produce incorrect age 0 population when actually implemented with proper life tables
-
-#### Proposed Solution
-Load region/period-specific life tables from UN World Population Prospects or DANE (Colombia statistics agency).
+When the inputs lack sufficient matching mortality data and the caller supplies
+no life table, `unabridge_df` uses the illustrative survivorship schedule. This
+assumes 4% mortality from birth to age one. To use a local estimate, pass the
+grouped deaths with the population or provide a life table for that series.
+[Under-five population example](../modules/abridger/DEMOGRAPHIC_IMPROVEMENTS_QUICKSTART.md)
 
 ---
 
@@ -119,7 +52,13 @@ Add logging or return status indicator when fallback is triggered.
 
 ## Resolved Issues
 
-*None yet*
+### Population estimates at ages 0–4
+
+Earlier versions split every population total for ages 0–4 using the same
+illustrative survival schedule. The unabridged projection pipeline now estimates
+person-years lived at each age using census deaths and population from the
+same series. The split preserves the reported population total.
+[GitHub issue #23](https://github.com/crahal/PyCCM/issues/23)
 
 ---
 

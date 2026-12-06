@@ -363,6 +363,87 @@ class TestUnabridgeOneGroup:
 
 class TestUnabridgeDf:
     """Test full DataFrame unabridging"""
+
+    def test_bolivar_baseline_uses_matching_census_death_bands(self):
+        rows = [
+            # Raw 2018 Bolívar female census counts from conteos.rds.
+            (2, 2018, "censo_2018", "poblacion_total", "0-4", 78847),
+            (2, 2018, "censo_2018", "defunciones", "0-1", 266),
+            (2, 2018, "censo_2018", "defunciones", "2-4", 34),
+            (2, 2018, "censo_2018", "defunciones", "5-9", 13),
+            # Alternative sources and years must not inflate the census rates.
+            (2, 2018, "EEVV", "defunciones", "0-4", 406),
+            (2, 2019, "censo_2018", "defunciones", "0-4", 900),
+            # Explicit zero deaths imply equal person-years at all ages.
+            (1, 2018, "censo_2018", "defunciones", "0-4", 0),
+            (1, 2018, "censo_2018", "poblacion_total", "0-4", 500),
+        ]
+        keys = ["SEXO", "ANO", "FUENTE", "VARIABLE", "OMISION"]
+        counts = pd.DataFrame(rows, columns=["SEXO", "ANO", "FUENTE", "VARIABLE", "EDAD", "VALOR"])
+        counts["OMISION"] = np.nan
+        result = unabridge_df(counts, series_keys=keys, value_col="VALOR")
+        pop = result.query("VARIABLE == 'poblacion_total'").set_index(["SEXO", "EDAD"])["VALOR"]
+        # Independent integrals of survival for the two reported death rates,
+        # 266 / (2 * 78847/5) at ages 0–1 and 34 / (3 * 78847/5) at ages 2–4.
+        np.testing.assert_allclose(pop.loc[2].sort_index(),
+                                   [15926.475519, 15792.715598, 15720.561097, 15709.266923, 15697.980863])
+        assert pop.loc[2].sum() == pytest.approx(78847)
+        np.testing.assert_allclose(pop.loc[1], 100)
+        deaths = result.query("VARIABLE == 'defunciones' and SEXO == 2 and ANO == 2018 and FUENTE == 'censo_2018'")
+        deaths = deaths.set_index("EDAD")["VALOR"]
+        assert deaths.loc[["0", "1"]].sum() == pytest.approx(266)
+        assert deaths.loc[["2", "3", "4"]].sum() == pytest.approx(34)
+        assert (deaths >= 0).all()
+
+    def test_sparse_deaths_preserve_population_only_fallback(self):
+        counts = pd.DataFrame({
+            "VARIABLE": ["poblacion_total", "defunciones"],
+            "EDAD": ["0-4", "0-1"],
+            "VALOR": [1000.0, 15.0],
+        })
+        result = unabridge_df(counts, series_keys=["VARIABLE"], value_col="VALOR")
+        expected = unabridge_df(counts.iloc[:1], series_keys=["VARIABLE"], value_col="VALOR")
+        np.testing.assert_allclose(result.query("VARIABLE == 'poblacion_total'").VALOR, expected.VALOR)
+
+    def test_known_infant_population_only_needs_mortality_at_ages_one_to_four(self):
+        counts = pd.DataFrame({
+            "VARIABLE": ["poblacion_total", "poblacion_total", "defunciones"],
+            "EDAD": ["0-4", "0", "1-4"], "VALOR": [1000, 200, 40],
+        })
+        result = unabridge_df(counts, series_keys=["VARIABLE"], value_col="VALOR")
+        by_age = result.query("VARIABLE == 'poblacion_total'").set_index("EDAD").VALOR
+        assert by_age.loc["0"] == pytest.approx(200)
+        # A constant annual rate of 40 / 800 makes adjacent Lx ratios exp(-0.05).
+        weights = np.exp(-0.05 * np.arange(4))
+        np.testing.assert_allclose(by_age.loc[["1", "2", "3", "4"]], 800 * weights / weights.sum())
+
+    @pytest.mark.parametrize("use_lx", [False, True])
+    def test_supplied_life_table_preserves_reported_subtotals(self, use_lx):
+        counts = pd.DataFrame({
+            "VARIABLE": "poblacion_total", "EDAD": ["0-4", "1-4", "3"], "VALOR": [1000, 720, 120]
+        })
+        ages = [5, 3, 1, 2, 0, 4]
+        table = pd.DataFrame({"age": ages, "lx": [10, 50, 85, 70, 100, 30]})
+        # Direct Lx takes precedence when both columns are present.
+        if use_lx:
+            weights = np.array([77.5, 60, 20])
+        else:
+            table["Lx"] = [4, 25, 90, 60, 100, 30]
+            table = table.set_index("age")
+            weights = np.array([90, 60, 30])
+        result = unabridge_df(counts, series_keys=["VARIABLE"], value_col="VALOR", life_table=table)
+        by_age = result.set_index("EDAD").VALOR
+        np.testing.assert_allclose(by_age.loc[["1", "2", "4"]], 600 * weights / weights.sum())
+        assert by_age.loc["0"] == pytest.approx(280)
+        assert by_age.loc["3"] == pytest.approx(120)
+        assert by_age.sum() == pytest.approx(1000)
+
+    def test_rejects_incomplete_or_ambiguous_supplied_table(self):
+        counts = pd.DataFrame({"VARIABLE": "poblacion_total", "EDAD": ["0-4"], "VALOR": [300]})
+        for table in [pd.DataFrame({"lx": [100, 92, 85, 80, 75]}),
+                      pd.DataFrame({"age": [0, 1, 2, 3, 3, 4], "Lx": 90})]:
+            with pytest.raises(ValueError, match="[Ll]ife table"):
+                unabridge_df(counts, series_keys=["VARIABLE"], value_col="VALOR", life_table=table)
     
     def test_unabridge_multiple_groups(self):
         """Test unabridging with multiple series"""

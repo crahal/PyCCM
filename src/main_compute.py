@@ -454,6 +454,7 @@ def main_wrapper(conteos, emi, imi, projection_range, sample_type, distribution=
         proj_M = pd.DataFrame()
         proj_T = pd.DataFrame()
         asfr_years_list = []
+        latest_lifetables = {}
 
         for year in range(START_YEAR, END_YEAR + 1, STEP_YEARS):
             year_asfr_list = []
@@ -665,6 +666,7 @@ def main_wrapper(conteos, emi, imi, projection_range, sample_type, distribution=
                         ma_window=MA_WIN,
                     )
                     if lt_M_t is not None and lt_F_t is not None and lt_T_t is not None:
+                        latest_lifetables[DPTO] = (lt_F_t, lt_M_t)
                         # Store lifetables for every year we rebuild them (not just start year)
                         lt_M_df = lt_M_t.reset_index(); lt_M_df["Sex"] = "M"
                         lt_F_df = lt_F_t.reset_index(); lt_F_df["Sex"] = "F"
@@ -738,8 +740,9 @@ def main_wrapper(conteos, emi, imi, projection_range, sample_type, distribution=
                 asfr_out["year"] = year
                 year_asfr_list.append(asfr_out)
 
-                if lt_F_t is None or lt_M_t is None:
-                    raise RuntimeError("Life tables not initialized before projection.")
+                if DPTO not in latest_lifetables:
+                    raise RuntimeError(f"No observed life table for {DPTO} ({death_choice}) by {year}.")
+                lt_F_t, lt_M_t = latest_lifetables[DPTO]
 
                 mort_factor = _mortality_factor_for_year(year, DPTO)
                 mort_improv_scalar = float(np.clip(1.0 - mort_factor, 0.0, 0.999999))

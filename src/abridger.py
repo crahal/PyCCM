@@ -63,8 +63,7 @@ def collapse_convention2(df: pd.DataFrame) -> pd.DataFrame:
 
 def default_survivorship_0_to_5() -> Dict[int, float]:
     """
-    Illustrative survivorship l_x for x=0-5.
-    Replace with series-specific values if you have life tables by dept/sex/year.
+    Illustrative survivorship at ages 0–5 for series without usable mortality data.
     """
     l0 = 1.00
     l1 = 0.96                 # ~4% infant mortality
@@ -133,71 +132,148 @@ def _solve_smooth(A: np.ndarray, b: np.ndarray, n: int, ridge: float = 1e-6) -> 
 # ----------------------------- Core unabridging -----------------------------
 
 
+def _under_five_points(constraints, age_weights):
+    """Allocate nested totals from the narrowest reported band outwards."""
+    totals = {}
+    for lo, hi, count in constraints:
+        totals[lo, hi] = totals.get((lo, hi), 0.0) + count
+
+    points = {}
+    for (lo, hi), total in sorted(totals.items(), key=lambda item: item[0][1] - item[0][0]):
+        ages = range(lo, hi + 1)
+        unreported = [age for age in ages if age not in points]
+        allocated = sum(points.get(age, 0.0) for age in ages)
+        remainder = total - allocated
+        if (remainder < 0 or not unreported) and np.isclose(total, allocated, rtol=1e-12, atol=1e-12):
+            remainder = 0.0
+        if remainder < 0 or (not unreported and remainder != 0):
+            raise ValueError(f"Inconsistent reported totals for ages {lo}–{hi}")
+        if unreported:
+            weights = weights_from_nLx(age_weights, unreported)
+            points.update(zip(unreported, remainder * weights))
+    return points
+
+
+def _period_person_years(population, death_bands):
+    """Estimate annual Lx at ages under five using observed deaths / exposure.
+
+    Within each reported death band, assume a constant force of mortality.
+    At single age x this gives Lx = lx * (1 - exp(-mx)) / mx, with Lx = lx
+    when mx is zero. The radix cancels when normalizing within a population bin.
+    """
+    ages = sorted(population)
+    rates = {}
+    for lo, hi, deaths in death_bands:
+        group = range(lo, hi + 1)
+        if hi < ages[0] or lo > ages[-1]:
+            continue
+        if any(age not in population or age in rates for age in group):
+            return None
+        exposure = sum(population[age] for age in group)
+        if not np.isfinite(exposure) or exposure <= 0 or not np.isfinite(deaths) or deaths < 0:
+            return None
+        rates.update(dict.fromkeys(group, deaths / exposure))
+    if rates.keys() != population.keys():
+        return None
+
+    mx = np.array([rates[age] for age in ages])
+    cumulative_hazard = np.concatenate(([0.0], np.cumsum(mx[:-1])))
+    lx = np.exp(-cumulative_hazard)
+    lived = np.divide(-np.expm1(-mx), mx, out=np.ones_like(mx), where=mx > 0)
+    return dict(zip(ages, lx * lived))
+
+
 def _apply_infant_adjustment(constraints: List[Tuple[int,int,float]],
                              variable: str,
                              lx: Optional[Dict[int, float]] = None,
-                             a0: float = 0.10) -> List[Tuple[int,int,float]]:
-    """
-    For VARIABLE == 'poblacion_total':
-      - If 0–4 and age 0 present, split remainder 1–4 with nLx weights.
-      - If 0–4 only, split 0-4 with nLx weights.
-      - If 1–4 present, split 1-4 with nLx weights.
-    Constraints are (lo, hi, total) with hi==lo for point constraints.
-    
-    Parameters
-    ----------
-    constraints : List of (lo, hi, total) tuples; hi==None (open-ended) skipped downstream
-    variable : VARIABLE string from the data; adjustment only for 'poblacion_total'
-    lx : Optional dict of survivorship l_x for x=0-5; if None, use default illustrative values
-    a0 : Infant fraction of first-year exposure; default 0.10
-    """
-    
-    # Only apply for poblacion_total
-    if variable != "poblacion_total":
+                             a0: float = 0.10,
+                             *, person_years=None, death_bands=()) -> List[Tuple[int,int,float]]:
+    """Split 0–4 or 1–4 population totals, preserving any finer observations."""
+    if variable != "poblacion_total" or not any(
+        (lo, hi) in ((0, 4), (1, 4)) for lo, hi, _ in constraints
+    ):
         return constraints
 
-    if lx is None:
-        lx = default_survivorship_0_to_5()
-    L = nLx_1year(lx, a0=a0)
+    early = [(lo, hi, v) for lo, hi, v in constraints if hi is not None and hi <= 4]
+    if person_years is None and death_bands:
+        # The census gives grouped exposures. Respect all observed totals and
+        # start with equal exposure only within the ages still unresolved.
+        provisional = _under_five_points(early, dict.fromkeys(range(5), 1.0))
+        # When age zero is known (directly or by difference), survival to age
+        # one cancels from the relative weights for ages 1–4.
+        if (any((lo, hi) in ((0, 0), (1, 4)) for lo, hi, _ in early)
+                and all(lo > 0 for lo, _, _ in death_bands)):
+            provisional.pop(0, None)
+        person_years = _period_person_years(provisional, death_bands)
+    if person_years is None:
+        if lx is None:
+            lx = default_survivorship_0_to_5()
+        person_years = nLx_1year(lx, a0=a0)
+
+    points = _under_five_points(early, person_years)
+    older = [(lo, hi, v) for lo, hi, v in constraints if hi is None or hi > 4]
+    return older + [(age, age, count) for age, count in points.items()]
 
 
-    cons = list(constraints)
-    has_pt0 = any((lo == 0 and hi == 0) for (lo, hi, _) in cons)
-    has_04  = any((lo == 0 and hi == 4) for (lo, hi, _) in cons)
-    has_14  = any((lo == 1 and hi == 4) for (lo, hi, _) in cons)
+def _table_person_years(life_table: pd.DataFrame) -> dict:
+    """Read one single-year life table, preferring its own exposure convention."""
+    table = life_table.copy()
+    if "age" in table:
+        table = table.set_index("age")
+    elif "EDAD" in table:
+        table = table.set_index("EDAD")
+    table.index = pd.to_numeric(table.index, errors="coerce")
+    early = table.loc[table.index.isin(range(6))]
+    if early.index.has_duplicates:
+        raise ValueError("Supply a single life table with one row per age")
+    if "n" in early and not early["n"].reindex(range(5)).eq(1).all():
+        raise ValueError("Life table ages 0–4 must be one-year intervals")
+    if "Lx" in early:
+        values = early["Lx"].reindex(range(5)).to_numpy(dtype=float)
+        if np.isfinite(values).all() and (values >= 0).all() and values.sum() > 0:
+            return dict(enumerate(values))
+        raise ValueError("Life table requires finite nonnegative Lx for ages 0–4 and positive total Lx")
+    if "lx" in early:
+        values = early["lx"].reindex(range(6)).to_numpy(dtype=float)
+        if (not np.isfinite(values).all() or values[0] <= 0
+                or (values < 0).any() or (np.diff(values) > 0).any()):
+            raise ValueError("Life table requires non-increasing, nonnegative lx at ages 0–5 and positive l0")
+        a0 = float(early.at[0, "ax"]) if "ax" in early else 0.10
+        if not 0 <= a0 <= 1:
+            raise ValueError("Life table infant ax must be in [0, 1]")
+        return nLx_1year(dict(enumerate(values)), a0=a0)
+    raise ValueError("Life table must contain Lx or lx")
 
 
-    if has_04 and has_pt0:
-        T04 = sum(v for (lo, hi, v) in cons if (lo == 0 and hi == 4))
-        T0  = sum(v for (lo, hi, v) in cons if (lo == 0 and hi == 0))
-        T14 = max(T04 - T0, 0.0)
-        cons = [(lo, hi, v) for (lo, hi, v) in cons if not (lo == 0 and hi == 4)]
-        w = weights_from_nLx(L, [1,2,3,4])
-        cons.extend([(a, a, float(wa*T14)) for a, wa in zip([1,2,3,4], w)])
+def _series_key(row, keys):
+    return tuple(None if pd.isna(row[key]) else row[key] for key in keys)
 
 
-    elif has_04 and not has_pt0:
-        T04 = sum(v for (lo, hi, v) in cons if (lo == 0 and hi == 4))
-        cons = [(lo, hi, v) for (lo, hi, v) in cons if not (lo == 0 and hi == 4)]
-        w = weights_from_nLx(L, [0,1,2,3,4])
-        cons.extend([(a, a, float(wa*T04)) for a, wa in zip([0,1,2,3,4], w)])
-
-
-    if has_14:
-        T14 = sum(v for (lo, hi, v) in cons if (lo == 1 and hi == 4))
-        cons = [(lo, hi, v) for (lo, hi, v) in cons if not (lo == 1 and hi == 4)]
-        w = weights_from_nLx(L, [1,2,3,4])
-        cons.extend([(a, a, float(wa*T14)) for a, wa in zip([1,2,3,4], w)])
-
-
-    return cons
+def _early_death_bands(work, keys, value_col):
+    """Index reported death bands without pooling sources, years or sexes."""
+    deaths = work.loc[work["VARIABLE"].eq("defunciones") & work["EDAD_MAX"].le(4)]
+    result = {}
+    if deaths.empty:
+        return result
+    groups = deaths.groupby(keys, dropna=False, observed=True) if keys else [((), deaths)]
+    for _, group in groups:
+        bands = {}
+        raw = [parse_edad(label) for label in group["EDAD"]]
+        # In conteos the paired labels 0-1 and 2-4 partition the under-five
+        # deaths. Keep that first total over both ages when estimating rates.
+        paired = set(raw) == {(0, 1), (2, 4)}
+        for original, lo, hi, count in zip(raw, group["EDAD_MIN"], group["EDAD_MAX"], group[value_col]):
+            band = original if paired else (int(lo), int(hi))
+            bands[band] = bands.get(band, 0.0) + float(count)
+        result[_series_key(group.iloc[0], keys)] = [(lo, hi, count) for (lo, hi), count in bands.items()]
+    return result
 
 
 def _unabridge_one_group(g: pd.DataFrame,
                          series_keys: List[str],
                          variable: str,
                          value_col: str,
-                         ridge: float = 1e-6) -> pd.DataFrame:
+                         ridge: float = 1e-6, *, person_years=None, death_bands=()) -> pd.DataFrame:
     """
     Return single-year rows for one (series_keys) group.
     
@@ -224,8 +300,12 @@ def _unabridge_one_group(g: pd.DataFrame,
             for r in finite.itertuples(index=False)]
 
 
-    # Infant adjustment for poblacion_total
-    cons = _apply_infant_adjustment(cons, variable=variable)
+    if variable == "defunciones" and death_bands:
+        cons = [row for row in cons if row[1] > 4] + death_bands
+    else:
+        cons = _apply_infant_adjustment(
+            cons, variable=variable, person_years=person_years, death_bands=death_bands
+        )
 
 
     # Age support from constraints
@@ -261,6 +341,12 @@ def _unabridge_one_group(g: pd.DataFrame,
     b = np.asarray(b_vals, dtype=float)
     x = _solve_smooth(A, b, n=len(ages), ridge=ridge)
 
+    if variable == "defunciones" and death_bands:
+        # Clipping a negative spline estimate can inflate a whole band's deaths.
+        # Keep the fitted shape within each reported total used by the life table.
+        fitted = {age: x[idx[age]] for age in ages if age <= 4}
+        for age, count in _under_five_points(death_bands, fitted).items():
+            x[idx[age]] = count
     
     out = pd.DataFrame({
         **{col: g.iloc[0][col] if col in g.columns else np.nan for col in series_keys},
@@ -273,7 +359,8 @@ def _unabridge_one_group(g: pd.DataFrame,
 def unabridge_df(df: pd.DataFrame,
                  series_keys: Iterable[str] = SERIES_KEYS_DEFAULT,
                  value_col: str = "VALOR_corrected",
-                 ridge: float = 1e-6) -> pd.DataFrame:
+                 ridge: float = 1e-6,
+                 life_table: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     """
     Unabridge a conteos-like DataFrame using 'value_col' for counts.
     Returns a DataFrame with the same series keys and EDAD as single-year strings.
@@ -284,6 +371,11 @@ def unabridge_df(df: pd.DataFrame,
     series_keys : List of columns defining series (default SERIES_KEYS_DEFAULT).
     value_col : Column name for counts (default 'VALOR_corrected').
     ridge : Ridge regularization for smoothing (default 1e-6).
+    life_table : Optional single-year table for one population series. Supply Lx at
+        ages 0–4, or lx at ages 0–5 (with optional infant ax), indexed by age or
+        with an age column. Otherwise, when matching deaths are present, estimate
+        person-years from the reported death bands and provisional census exposures.
+        Series without complete under-five mortality data use the illustrative table.
     
     Notes
     -----
@@ -302,11 +394,24 @@ def unabridge_df(df: pd.DataFrame,
     work = collapse_convention2(work)
 
 
+    match_keys = [key for key in series_keys if key != "VARIABLE"]
+    death_bands = {}
+    person_years = None
+    if "VARIABLE" in work:
+        death_bands = _early_death_bands(work, match_keys, value_col)
+        population = work.loc[work["VARIABLE"].eq("poblacion_total")]
+        if life_table is not None and not population.empty:
+            if len(population[series_keys].drop_duplicates()) != 1:
+                raise ValueError("Supply a separate life table for each population series")
+            person_years = _table_person_years(life_table)
+
     outputs = []
     passthrough = []
 
     # Process each group 
     for _, g in work.groupby(series_keys, dropna=False):
+        if "VARIABLE" not in series_keys and "VARIABLE" in g and g["VARIABLE"].nunique() > 1:
+            raise ValueError("Include VARIABLE in series_keys when a group contains multiple variables")
         var = g.iloc[0]["VARIABLE"] if "VARIABLE" in g.columns else ""
         # single-year/open-ended passthrough (EDAD_MAX is NaN => open-ended or unparsable)
         open_or_nan = g[g["EDAD_MAX"].isna()].copy()
@@ -318,7 +423,9 @@ def unabridge_df(df: pd.DataFrame,
             passthrough.append(open_or_nan[keep_cols].copy())
 
 
-        out = _unabridge_one_group(g, series_keys, variable=str(var), value_col=value_col, ridge=ridge)
+        bands = death_bands.get(_series_key(g.iloc[0], match_keys), ())
+        out = _unabridge_one_group(g, series_keys, variable=str(var), value_col=value_col,
+                                   ridge=ridge, person_years=person_years, death_bands=bands)
         if not out.empty:
             outputs.append(out)
 
@@ -645,7 +752,8 @@ def unabridge_all(*,
                   imi: pd.DataFrame,
                   series_keys: Iterable[str] = SERIES_KEYS_DEFAULT,
                   conteos_value_col: str = "VALOR_corrected",
-                  ridge: float = 1e-6) -> Dict[str, pd.DataFrame]:
+                  ridge: float = 1e-6,
+                  life_table: Optional[pd.DataFrame] = None) -> Dict[str, pd.DataFrame]:
     """
     Unabridge DataFrames for analysis. 
     
@@ -657,6 +765,7 @@ def unabridge_all(*,
     series_keys : List of columns defining series (default SERIES_KEYS_DEFAULT).
     conteos_value_col : Column name for counts in 'df' (default 'VALOR_corrected').
     ridge : Ridge regularization for smoothing (default 1e-6).
+    life_table : Optional single-year life table for the population series in df.
 
     Returns
     -------
@@ -678,6 +787,7 @@ def unabridge_all(*,
         series_keys=series_keys,
         value_col=conteos_value_col,
         ridge=ridge,
+        life_table=life_table,
     )
 
 
