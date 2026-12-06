@@ -27,7 +27,6 @@ from typing import Callable, NamedTuple
 import os
 import sys
 import zlib
-import multiprocessing as mp
 import numpy as np
 import pandas as pd
 from tqdm import tqdm
@@ -67,7 +66,7 @@ except ConfigError as exc:
         raise SystemExit(str(exc)) from None
     raise
 # Main process PID for logging guard
-_MAIN_PID = os.getpid() if mp.current_process().name == "MainProcess" else None
+_MAIN_PID = os.getpid() if __name__ == "__main__" else None
 
 # Diagnostics
 PRINT_TARGET_CSV = bool(CFG.get("diagnostics", {}).get("print_target_csv", True))
