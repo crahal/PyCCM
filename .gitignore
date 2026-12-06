@@ -193,3 +193,6 @@ cython_debug/
 .cursorignore
 .cursorindexingignore
 .vscode/settings.json
+
+/slides/
+/subcontracting/
