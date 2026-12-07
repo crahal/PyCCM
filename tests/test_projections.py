@@ -174,6 +174,105 @@ class TestFormatAgeLabelsFromLifetableIndex:
 class TestMakeProjections:
     """Test Leslie matrix construction and population projection."""
 
+    @staticmethod
+    def _project_grouped(female, male, female_births=10, male_births=10, **overrides):
+        k = len(female)
+        inputs = dict(net_F=np.zeros(k), net_M=np.zeros(k), n=k-1, X=1, fert_start_idx=0,
+                      conteos_all_2018_M_n_t=male_births, conteos_all_2018_F_n_t=female_births,
+                      lt_2018_F_t=female, lt_2018_M_t=male,
+                      conteos_all_2018_F_p_t=np.full(k, 100.), conteos_all_2018_M_p_t=np.zeros(k),
+                      asfr_2018=pd.Series([0.1], index=["5"]), l0=100, year=2018,
+                      DPTO="A", death_choice="EEVV", mort_improv_F=0, mort_improv_M=0,
+                      survival_method="person_years")
+        inputs.update(overrides)
+        return make_projections(**inputs)
+
+    @pytest.mark.parametrize("sex, position, width", [
+        ("F", 0, np.inf), ("F", 1, np.nan), ("M", 0, -1), ("M", 1, 75),
+    ])
+    def test_person_years_checks_reported_closed_widths(self, sex, position, width):
+        female = pd.DataFrame({"lx": [100, 80, 60], "Lx": [450, 350, 300], "n": 5.},
+                              index=[0, 5, 10])
+        male = female.copy()
+        table = female if sex == "F" else male
+        table.loc[table.index[position], "n"] = width
+        with pytest.raises(ValueError, match="Closed life-table widths"):
+            self._project_grouped(female, male)
+
+    @pytest.mark.parametrize("ages", [[], [0], [1, 6, 11], [0, 1.5, 3], [0, 5, 11], [0, 5, np.nan]])
+    def test_person_years_rejects_invalid_age_grids_before_constructing_projection(self, ages):
+        table = pd.DataFrame({"lx": 100., "Lx": 100.}, index=ages)
+        with pytest.raises(ValueError, match="person_years survival requires"):
+            self._project_grouped(table, table)
+
+    @pytest.mark.parametrize("vector", ["net_F", "conteos_all_2018_M_p_t"])
+    def test_person_years_requires_one_count_per_age(self, vector):
+        table = pd.DataFrame({"lx": [100, 80, 60], "Lx": [450, 350, 300]}, index=[0, 5, 10])
+        with pytest.raises(ValueError, match="one-dimensional"):
+            self._project_grouped(table, table, **{vector: np.zeros((3, 1))})
+
+    @pytest.mark.parametrize("female_births,male_births,female_share", [
+        ([4, np.nan], [0], 1.), ([0], [3], 0.), ([0], [np.nan], .5), ([5, 1], [4], .6),
+    ])
+    def test_person_years_uses_observed_sex_shares_even_for_sparse_births(
+        self, female_births, male_births, female_share
+    ):
+        # The open group's nominal width does not enter closed-age survival.
+        table = pd.DataFrame({"lx": [100, 80, 60], "Lx": [450, 350, 300], "n": [5, 5, 20]},
+                             index=[0, 5, 10])
+        _, _, _, males, females, _ = self._project_grouped(table, table, female_births, male_births)
+        end_mothers = 100 * 350 / 450
+        surviving_newborns = (100 + end_mothers) / 2 * 0.1 * 5 * (450 / 500)
+        assert females.VALOR_corrected.iloc[0] == pytest.approx(female_share * surviving_newborns)
+        assert males.VALOR_corrected.iloc[0] == pytest.approx((1 - female_share) * surviving_newborns)
+
+    @pytest.mark.parametrize("width", [1, 5])
+    def test_person_year_method_uses_sex_specific_birth_and_open_survival(self, width):
+        ages = np.arange(4) * width
+        female = pd.DataFrame({"lx": [100, 80, 60, 40], "n": width,
+                               "Lx": width * np.array([90, 70, 50, 150])}, index=ages)
+        male = pd.DataFrame({"lx": [100, 60, 40, 20], "n": width,
+                             "Lx": width * np.array([80, 50, 30, 40])}, index=ages)
+        zeros = np.zeros(4)
+        population = np.array([20., 30., 100., 10.])
+        mm, mf, ff, males, females, _ = make_projections(
+            zeros, zeros, 3, 1, 1, [100], [100], female, male, population, population,
+            pd.Series([0.1], index=[str(2 * width)]), 100, 2018, "A", "EEVV",
+            mort_improv_F=0, mort_improv_M=0, survival_method="person_years",
+        )
+        np.testing.assert_allclose(ff[[1, 2], [0, 1]], [70/90, 50/70])
+        np.testing.assert_allclose(mm[[1, 2], [0, 1]], [50/80, 30/50])
+        np.testing.assert_allclose(ff[-1, -2:], [0.75, 0.75])
+        np.testing.assert_allclose(mm[-1, -2:], [4/7, 4/7])
+        end_mothers = population[1] * 50 / 70
+        births = (population[2] + end_mothers) / 2 * width * 0.1
+        assert females["VALOR_corrected"].iloc[0] == pytest.approx(births * 0.5 * 0.9)
+        assert males["VALOR_corrected"].iloc[0] == pytest.approx(births * 0.5 * 0.8)
+        assert mf[0, 2] == pytest.approx(0.02 * width)
+        assert mf[0, 1] == pytest.approx(0.02 * width * 50 / 70)
+
+    @pytest.mark.parametrize("start_younger,start_fertile,net_fertile,expected_births", [
+        (100, 0, 0, 25),   # A cohort enters the only fertile age group.
+        (0, 100, 0, 25),   # A cohort leaves the only fertile age group.
+        (100, 0, 40, 30),  # Half the arrivals enter at either end of the step.
+    ])
+    def test_person_years_counts_maternal_exposure_at_both_endpoints(
+        self, start_younger, start_fertile, net_fertile, expected_births
+    ):
+        ages = np.arange(0, 35, 5)
+        table = pd.DataFrame({"lx": 100., "Lx": 500., "n": 5}, index=ages)
+        start = np.zeros(len(ages))
+        start[2:4] = [start_younger, start_fertile]
+        net = np.zeros(len(ages))
+        net[3] = net_fertile
+        # main_compute places the first half of migration in the starting stock.
+        _, _, _, _, female, total = self._project_grouped(
+            table, table, conteos_all_2018_F_p_t=start + net / 2, net_F=net,
+            asfr_2018=pd.Series([0.1], index=["15-19"]),
+        )
+        assert female.VALOR_corrected.iloc[3] == pytest.approx(start_younger + net_fertile / 2)
+        assert total.VALOR_corrected.iloc[0] == pytest.approx(expected_births)
+
     @pytest.mark.parametrize(
         "step, labels, maternal_ages",
         [

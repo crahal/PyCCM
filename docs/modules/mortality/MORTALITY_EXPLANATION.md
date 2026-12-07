@@ -282,20 +282,42 @@ Replaces $q_x$ with P-spline smoothed values:
 
 **Purpose:** Optimal smoothing respecting Poisson variance structure.
 
-**C) Open Interval Repair**
+**C) Mortality in the final open age group**
 
-**Problem:** Numerical issues can cause $L_\omega > L_{\omega-1}$ (impossible - person-years should decline).
+The last row represents every age from $\omega$ onward. Its person-years can
+therefore exceed those in the preceding closed interval. Under the usual
+stationary life-table assumption, $q_\omega=1$, $e_\omega=a_\omega=1/m_\omega$
+and $T_\omega=L_\omega=l_\omega e_\omega$.
+[Human Mortality Database Methods Protocol, section 7.1](https://www.mortality.org/File/GetDocument/Public/Docs/MethodsProtocolV6.pdf)
 
-**Solution:**
-```python
-if L[last] > L[prev]:
-    # Increase m[last] to reduce L[last]
-    new_m = l[last] / (L[prev] - epsilon)
-    m[last] = max(m[last], new_m)
-    L[last] = l[last] / m[last]
-```
+Set `projections.survival_method: person_years` to use this closure in the
+projection. For a direct call to `make_lifetable`, pass
+`open_interval_method="observed"`. Positive terminal deaths and exposure
+give $m_\omega=D_\omega/E_\omega$ directly, including when moving-average
+smoothing is active at closed ages. In the DANE mortality workshop's
+`D&P.xlsx` example, 1,083 deaths at 100+ among 5,546 women exposed give a
+remaining life expectancy of 5.12 years under this assumption.
+PyCCM calculates this terminal expectancy directly from the rate, including
+when numerical underflow leaves zero survivors from the starting radix.
 
-Forces monotonic decline in $L_x$.
+For a sparse terminal observation, PyCCM pools deaths and exposure back to
+the nearest preceding group with a positive death count and exposure. The
+search covers groups starting within ten years of the open age and excludes
+age zero. Groups with missing counts or zero exposure contribute nothing.
+The person-years projection retains zero counts for empty cohorts. It forms
+combined-sex rates by summing usable sex-specific death/exposure pairs at
+each age. For example, one female death over 1,000 female person-years and
+seven male deaths with no male exposure give a combined rate of 0.001.
+If this window supplies no rate, a multirow table falls back to the legacy
+closure described below. A table consisting solely of an unobserved open
+interval cannot supply a finite estimate and raises an error. The pooling
+rule is a PyCCM fallback. DANE's `lt_itera` workshop exercise instead
+supplies an external target for life expectancy in the open group.
+
+The default `open_interval_method="legacy"` retains the historical
+calculation. It increases the terminal rate when needed to cap open-interval
+person-years at the preceding interval's person-years. The final `n` column
+continues to record the configured nominal width in both modes.
 
 ---
 
@@ -361,7 +383,7 @@ Smoothed: 10 → 10.5 → 11.2 (monotonic increase)
 
 **3. Soft Failures**
 - Warnings instead of crashes
-- Automatic repairs (open interval monotonicity)
+- Legacy cap or observed-rate closure for open-interval person-years
 - Graceful degradation
 
 **4. Flexible Options**

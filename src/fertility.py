@@ -1,8 +1,10 @@
 # src/fertility.py
+from numbers import Real
 import pandas as pd
 import numpy as np
 from typing import Tuple, Dict
-from helpers import _find_col  # moved from here to helpers for reuse
+from abridger import parse_edad
+from helpers import _find_col, _tfr_from_asfr_df
 
 
 # ------------------------- Target TFR + custom convergence --------------------
@@ -100,9 +102,12 @@ def validate_asfr(asfr: pd.Series, ages, *, warnings_only: bool = True) -> list:
             f"Even high-fertility populations rarely exceed 0.35."
         )
     
-    # Check 3: TFR range
-    # TFR = sum of ASFR (assumes 1-year age groups; adjust if 5-year)
-    tfr = float(asfr.sum())
+    # Rates are annual births per woman. Integrate across the reported age bands.
+    try:
+        tfr = _tfr_from_asfr_df(asfr.dropna().to_frame(name="asfr"))
+    except ValueError:
+        tfr = np.nan
+        warnings_list.append("Cannot integrate TFR: use single ages or age bands such as '15-19'.")
     if tfr > 10.0:
         warnings_list.append(
             f"TFR {tfr:.2f} exceeds historical maximum (~9-10). "
@@ -199,3 +204,58 @@ def compute_asfr(
                 logging.warning(f"[ASFR Validation] {w}")
     
     return result
+
+
+def _census_band_total(counts: pd.Series, first: int, last: int) -> float:
+    """Sum reported counts when the bins exactly cover the requested ages."""
+    covered = set()
+    total = 0.0
+    for label, count in counts.items():
+        if pd.isna(label):
+            continue
+        if isinstance(label, (float, np.floating)) and label.is_integer():
+            label = int(label)
+        lo, hi = parse_edad(label)
+        if lo is None:
+            raise ValueError(f"Unrecognized census age label {label!r}")
+        if lo > last or (hi is not None and hi < first):
+            continue
+        if lo < first or hi is None or hi > last:
+            raise ValueError(f"Census bin {label!r} crosses the boundary of ages {first}–{last}")
+        ages = range(lo, hi + 1)
+        if not covered.isdisjoint(ages):
+            raise ValueError(f"Overlapping census bins in ages {first}–{last}")
+        if not isinstance(count, Real) or not np.isfinite(count) or count < 0:
+            raise ValueError(f"Ages {label} must have a finite, nonnegative population count")
+        covered.update(ages)
+        total += float(count)
+    if len(covered) != last - first + 1:
+        raise ValueError(f"Census bins must cover every age from {first} to {last}")
+    return total
+
+
+def census_pyramid_tfr(male: pd.Series, female: pd.Series, *, q5: float | None = None) -> pd.Series:
+    """Estimate average fertility over the five years before a census.
+
+    Supply counts by single age or closed age group for the same population
+    and date. Boys and girls must cover ages 0–4, and women must cover 15–49
+    with ages 25–34 distinguishable. Rows with missing age labels are omitted.
+    Optional q5 is the probability of death between birth and exact age five.
+
+    Returns the implied and extended TFRs of Hauer & Schmertmann (2020) and
+    their mortality-adjusted variants, in births per woman. Missing estimates
+    indicate zero exposure, an unavailable q5, or an extended multiplier
+    outside its demographic range.
+    """
+    if q5 is not None and (not isinstance(q5, Real) or not np.isfinite(q5) or not 0 <= q5 <= 1):
+        raise ValueError("q5 must be a probability between 0 and 1")
+    children = _census_band_total(male, 0, 4) + _census_band_total(female, 0, 4)
+    women = _census_band_total(female, 15, 49)
+    women_25_34 = _census_band_total(female, 25, 34)
+    ratio = children / women if women else np.nan
+    multiplier = 10.65 - 12.55 * women_25_34 / women if women else np.nan
+    implied = 7 * ratio
+    extended = multiplier * ratio if multiplier >= 0 else np.nan
+    survival = 1 - 0.75 * q5 if q5 is not None else np.nan
+    return pd.Series({"iTFR": implied, "xTFR": extended,
+                      "iTFR_plus": implied / survival, "xTFR_plus": extended / survival})

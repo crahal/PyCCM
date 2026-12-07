@@ -12,6 +12,14 @@ sys.path.insert(0, str(SRC))
 from data_loaders import ConfigError, _load_config
 
 
+def test_explicit_config_must_exist(tmp_path):
+    missing = tmp_path / "absent.yaml"
+    run = subprocess.run([sys.executable, str(SRC / "main_compute.py"), "--config", str(missing)],
+                         capture_output=True, text=True)
+    assert run.returncode != 0
+    assert f"configuration file does not exist: {missing}" in run.stderr
+
+
 @pytest.mark.parametrize("document, message", [
     ("[]", "mapping"), ("false", "mapping"), ("null", "mapping"),
     ("mortality: [", "line"),

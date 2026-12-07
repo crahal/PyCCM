@@ -1,24 +1,23 @@
 import os
 import re
-import math
 import numpy as np
 import pandas as pd
 import seaborn as sns
-import matplotlib.cm as cm
 import matplotlib.pyplot as plt
 import matplotlib.patheffects as pe
 from matplotlib.ticker import FuncFormatter
 import glob
 import unicodedata
-import geopandas as gpd
-import mapclassify as mc
 from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 from matplotlib.patches import FancyBboxPatch
-from shapely.geometry import Polygon, MultiPolygon
+from helpers import _tfr_from_asfr_df
 
 
 def plot_choropleth(root_shp_dir, fig_path, proj, scenario, base_year_req,
                     target_year_req, death_choices_trip):
+    import geopandas as gpd
+    import mapclassify as mc
+    from shapely.geometry import Polygon, MultiPolygon
 
     def deaccent(s):
         if s is None: return None
@@ -281,33 +280,32 @@ def plot_choropleth(root_shp_dir, fig_path, proj, scenario, base_year_req,
 
 
 
+def _projection_tfr(asfr, scenario, death_choice, year=None):
+    """Integrate one exported fertility schedule per department and year."""
+    mask = asfr["scenario"].eq(scenario) & asfr["death_choice"].eq(death_choice)
+    if "Sex" in asfr:
+        mask &= asfr["Sex"].eq("F")
+    if year is not None:
+        mask &= asfr["year"].eq(year)
+    selected = asfr.loc[mask]
+    if selected.empty:
+        raise ValueError(f"No ASFR rows for scenario={scenario}, death_choice={death_choice}, year={year}.")
+
+    parameters = [p for p in ("default_tfr_target", "improvement_total", "ma_window") if p in selected]
+    if parameters and len(selected[parameters].drop_duplicates()) != 1:
+        raise ValueError("Select a single combination of fertility and mortality parameters before plotting TFR.")
+    groups = ["DPTO_NOMBRE", "year"]
+    if selected.duplicated([*groups, "EDAD"]).any():
+        raise ValueError("Multiple fertility rates for the same department, year and age.")
+    # The projection computes its target and baseline TFR across this same
+    # set of ages, including any reported fertility below 15 or above 49.
+    return (selected.set_index("EDAD")
+            .groupby([*groups, *parameters], as_index=False, dropna=False, observed=True)
+            .agg(TFR=("asfr", lambda rates: _tfr_from_asfr_df(rates.to_frame("asfr")))))
+
+
 def plot_tfr_converge(asfr, scenario, death_choice, fig_path):
-    #    @TODO this is generalised badly
-    df = asfr.query(f"scenario == 'high' and death_choice == 'censo_2018'").copy()
-    if df.empty:
-        raise ValueError(f"No ASFR rows after filtering: death_choice={death_choice}, scenario={scenario}.")
-
-    lo_w = df["EDAD"].map(parse_edad_width)
-    df["age_lo"] = lo_w.map(lambda t: t[0]).astype(int)
-    df["width"]  = lo_w.map(lambda t: t[1]).astype(int)
-
-    # keep childbearing ages (15–49 inclusive); if a 80+ bin exists it is automatically excluded
-    df = df[(df["age_lo"] >= 15) & (df["age_lo"] <= 49)].copy()
-
-    # ---------------- TFR = sum(asfr * width) ----------------
-    tfr = (
-        df.assign(contrib = df["asfr"].astype(float) * df["width"].astype(float))
-          .groupby(["DPTO_NOMBRE","year"], as_index=False)["contrib"]
-          .sum()
-          .rename(columns={"contrib": "TFR"})
-          .sort_values(["DPTO_NOMBRE","year"])
-    )
-
-    # target TFR (from file if present; otherwise set explicitly)
-    if "default_tfr_target" in asfr.columns and asfr["default_tfr_target"].notna().any():
-        target_tfr = float(asfr.loc[asfr["default_tfr_target"].notna(), "default_tfr_target"].iloc[0])
-    else:
-        target_tfr = 1.45
+    tfr = _projection_tfr(asfr, scenario, death_choice)
 
     # ---------------- plotting with unique colors ----------------
     plt.rcParams.update({
@@ -321,7 +319,7 @@ def plot_tfr_converge(asfr, scenario, death_choice, fig_path):
     rest = tfr[tfr["DPTO_NOMBRE"] != "total_nacional"] if has_nat else tfr
 
     dptos = sorted(rest["DPTO_NOMBRE"].unique())
-    cmap  = cm.get_cmap("nipy_spectral", len(dptos))  # large, discrete palette
+    cmap  = plt.get_cmap("nipy_spectral", max(1, len(dptos)))  # large, discrete palette
 
     fig, ax = plt.subplots(figsize=(12, 6.5))
 
@@ -332,8 +330,10 @@ def plot_tfr_converge(asfr, scenario, death_choice, fig_path):
     if has_nat and not nat.empty:
         ax.plot(nat["year"], nat["TFR"], lw=2.2, color="black", alpha=0.85, label="total_nacional")
 
-    ax.axhline(target_tfr, ls="--", lw=1.6, color="black", alpha=0.8,
-               label=f"Target TFR = {target_tfr:.2f}")
+    if "default_tfr_target" in tfr and pd.notna(tfr["default_tfr_target"].iat[0]):
+        target_tfr = float(tfr["default_tfr_target"].iat[0])
+        ax.axhline(target_tfr, ls="--", lw=1.6, color="black", alpha=0.8,
+                   label=f"Default TFR target = {target_tfr:.2f}")
 
     ax.set_xlabel("Year")
     ax.set_ylabel("Total Fertility Rate (TFR)")
@@ -348,57 +348,13 @@ def plot_tfr_converge(asfr, scenario, death_choice, fig_path):
     plt.savefig(fig_path, bbox_inches='tight')
 
 
-def parse_edad_width(label: str) -> tuple[int, int]:
-    """
-    Return (lower_age, width_in_years) from EDAD label.
-    Accepts 'x', 'x-y', 'x+'; inclusive upper bounds for 'x-y'.
-    """
-    s = str(label).strip()
-    if s.endswith("+"):
-        a = int(re.sub(r"\D", "", s))
-        return a, 1  # width=1 suffices; we later restrict to <=49 so tail is dropped
-    if "-" in s:
-        lo, hi = s.split("-", 1)
-        lo, hi = int(lo), int(hi)
-        return lo, hi - lo + 1
-    return int(s), 1
-
-
-def plot_tfr(asfr, colors, year, fig_path):
-    df = asfr.query(f"scenario == 'high' and death_choice == 'EEVV' and year == {year} and Sex == 'F'").copy()
-
-    # ---------- helpers: parse EDAD -> (lower_age, width) ----------
-    def parse_edad(s: str):
-        s = str(s).strip()
-        if s.endswith("+"):
-            a = int(re.sub(r"\D", "", s))
-            return a, math.inf
-        if "-" in s:
-            lo, hi = s.split("-", 1)
-            lo, hi = int(lo), int(hi)
-            return lo, hi - lo + 1
-        return int(s), 1
-
-    # parse and restrict to childbearing ages (lower bound in [15, 49])
-    lo_w = df["EDAD"].apply(parse_edad)
-    df["lower_age"] = lo_w.apply(lambda t: t[0])
-    df["width"] = lo_w.apply(lambda t: (49 - t[0] + 1) if (math.isinf(t[1]) and t[0] <= 49) else t[1])
-    df = df[(df["lower_age"] >= 15) & (df["lower_age"] <= 49)].copy()
-
-    # ---------- compute TFR by DPTO ----------
-    # TFR = sum_a ASFR_a * n_a over childbearing ages
-    df["contrib"] = df["asfr"].astype(float) * df["width"].astype(float)
-    tfr_by_dpto = (
-        df.groupby("DPTO_NOMBRE", as_index=False)["contrib"]
-        .sum()
-        .rename(columns={"contrib": "TFR"})
-        .sort_values("TFR", ascending=False)
-    )
+def plot_tfr(asfr, colors, year, fig_path, *, scenario="high", death_choice="EEVV"):
+    tfr_by_dpto = _projection_tfr(asfr, scenario, death_choice, year).sort_values("TFR", ascending=False)
 
     # ---------- plot (single subfigure) ----------
     fig, ax = plt.subplots(figsize=(12, 6))
     ax.bar(tfr_by_dpto["DPTO_NOMBRE"], tfr_by_dpto["TFR"], edgecolor="k")
-    ax.set_title("TFR (year=2018) — death_choice=EEVV, scenario=high")
+    ax.set_title(f"TFR (year={year}) — death_choice={death_choice}, scenario={scenario}")
     ax.set_ylabel("Total Fertility Rate")
     ax.set_xlabel("")
     ax.tick_params(axis="x", rotation=90)
@@ -725,6 +681,34 @@ def plot_death_choices(conteos, label, fig_path):
 
 
 
+def _dane_national_population(reference, sex):
+    """Return national totals for one sex from the DANE national projection CSV."""
+    sex_labels = {"T": "Total", "F": "Mujeres", "M": "Hombres"}
+    if sex not in sex_labels:
+        raise ValueError("Choose T, F or M for the DANE national comparison")
+    selected = reference.loc[reference["SEXO"].eq(sex_labels[sex]), ["ANO", "EDAD", "POPULATION"]].copy()
+    selected["POPULATION"] = pd.to_numeric(selected["POPULATION"], errors="raise")
+    if not np.isfinite(selected["POPULATION"]).all() or selected["POPULATION"].lt(0).any():
+        raise ValueError("DANE population counts must be finite and nonnegative")
+
+    # The CSV omits area labels. Through 2050 each age (including all ages)
+    # has two components and their national total. Later years have one row.
+    cells = selected.groupby(["ANO", "EDAD"], dropna=False)["POPULATION"].agg(["size", "max", "sum"])
+    additive = np.isclose(cells["sum"], 2 * cells["max"], rtol=1e-12, atol=1e-8)
+    ambiguous = ~(cells["size"].eq(1) | (cells["size"].eq(3) & additive))
+    if ambiguous.any():
+        year, age = cells.index[ambiguous][0]
+        raise ValueError(f"DANE components do not identify one national total for {sex} in {year} at age {age}")
+    national = cells["max"].reset_index(name="population")
+    all_ages = national["EDAD"].isna()
+    totals = national.loc[all_ages].set_index("ANO")["population"]
+    by_age = national.loc[~all_ages].groupby("ANO")["population"].sum()
+    common = totals.index.intersection(by_age.index)
+    if not np.allclose(totals.loc[common], by_age.loc[common], rtol=1e-12, atol=1e-8):
+        raise ValueError(f"DANE age counts disagree with the published all-ages total for {sex}")
+    return totals.combine_first(by_age).sort_index()
+
+
 def plot_proj(all_projections,
               Sex,
               death_choice,
@@ -736,7 +720,7 @@ def plot_proj(all_projections,
               title_label,
               fig_path,
               colors,
-              DANE=True):
+              DANE=True, *, dane_path=None):
     df_low, df_mid, df_high = get_age_projections(all_projections,
                                                   Sex,
                                                   death_choice,
@@ -746,19 +730,15 @@ def plot_proj(all_projections,
                                                   ma_window,
                                                   target_year)
 
-    if DANE:
-        df = pd.read_csv('../data/Projections_DANE_NAL_2018_2070.csv')
-        df_clean = (df.sort_values('POPULATION')
-                    .drop_duplicates(subset=['ANO', 'SEXO', 'EDAD'], keep='last'))
-        if Sex == 'T':
-            totals_from_ages = (df_clean.query("SEXO == 'Total' and EDAD.notna()")
-                                .groupby('ANO')['POPULATION'].sum())
-        elif Sex == 'M':
-            totals_from_ages = (df_clean.query("SEXO == 'Hombres' and EDAD.notna()")
-                                .groupby('ANO')['POPULATION'].sum())
-        elif Sex == 'F':
-            totals_from_ages = (df_clean.query("SEXO == 'Mujeres' and EDAD.notna()")
-                                .groupby('ANO')['POPULATION'].sum())
+    years = pd.Index(pd.concat([df_low["year"], df_mid["year"], df_high["year"]]).unique()).sort_values()
+    if years.empty:
+        raise ValueError("No projected population rows match the selected geography, sex and assumptions")
+    reference = None
+    if DANE and DPTO_NOMBRE == "total_nacional":
+        if dane_path is None:
+            dane_path = os.path.join(os.path.dirname(__file__), "..", "data", "Projections_DANE_NAL_2018_2070.csv")
+        dane = pd.read_csv(dane_path)
+        reference = _dane_national_population(dane.loc[dane["ANO"].isin(years)], Sex).reindex(years)
     # ---------------------------------
     # Plot
     # ---------------------------------
@@ -788,8 +768,8 @@ def plot_proj(all_projections,
         label="High",
         linestyle='--'
     )
-    if DANE:
-        ax1.plot(totals_from_ages.index, totals_from_ages, label='DANE', linestyle='--', color='k')
+    if reference is not None and reference.notna().any():
+        ax1.plot(reference.index, reference, label='DANE', linestyle='--', color='k')
 
     # Uncertainty band from E low/high (aligned by year)
     low = (df_low.loc[:, ["year", "population"]]
@@ -815,7 +795,7 @@ def plot_proj(all_projections,
     ax1.set_title(title_label, loc='left', fontsize=19, y=1.025, x=-0.05, fontweight='bold')
 
     lines = [
-        f"Projections: 2018-{target_year}  | SEXO: {Sex} | Region: {DPTO_NOMBRE}",
+        f"Projections: {years.min()}–{years.max()}  | SEXO: {Sex} | Region: {DPTO_NOMBRE}",
         f"Death Choice: {death_choice} | TFR target: {default_tfr_target}",
         f"Mortality improvement: {improvement_total}, MA window = {ma_window})"
     ]

@@ -52,9 +52,8 @@ lt_M_t = make_lifetable(...)
 # Fertility
 asfr = compute_asfr(...)  # From fertility.py
 
-# Migration
-net_F = PERIOD_YEARS * (imi_age_F - emi_age_F)  # Net flows
-net_M = PERIOD_YEARS * (imi_age_M - emi_age_M)
+# Signed migration counts allocated to this unit for the entire step
+net_M, net_F = task.interval_migration
 
 # Projection (integrates all components)
 L_MM, L_MF, L_FF, pop_M, pop_F, pop_T = make_projections(
@@ -120,14 +119,13 @@ asfr_projected = w * TFR_t  # Scale to target
 
 **Implementation:**
 ```python
-# Latest observed flows
+# Historical survivorship example for one sex
 imi_age = imi[(ANO == flows_year)].groupby('EDAD')['VALOR'].sum()
 emi_age = emi[(ANO == flows_year)].groupby('EDAD')['VALOR'].sum()
 net_annual = imi_age - emi_age
 
-# Scale by department/national ratio
-ratio = pop_dept / pop_national
-net_dept = ratio * net_annual
+# Department populations are indexed by age, with one column per department.
+net_dept = allocate_net_migration(net_annual, populations_by_department)[department]
 
 # Adjust exposures (mid-period)
 exposure = pop_start + (net_dept * PERIOD_YEARS / 2.0)
@@ -135,18 +133,20 @@ exposure = pop_start + (net_dept * PERIOD_YEARS / 2.0)
 
 **Demographic validity:**
 -  Age-specific net migration
--  Department-to-national scaling (proportional)
+-  Departmental allocation preserves the national flow within each age and sex
 -  Mid-period adjustment to exposures (standard practice)
 
-**Major limitation:** **Constant migration rates** (uses single year, no trends).
+In `person_years` mode the CLI sums the annual age- and sex-specific counts
+for all years in the projection interval and allocates that total. After the
+configured flow cutoff, both methods carry forward the cutoff year's counts.
 
-**Problem:** Migration is highly volatile (see Venezuela crisis 2015-2020). Using 2018 rates (peak crisis) for 50-year projection is unrealistic.
+Long-horizon results are sensitive to the cutoff year when observed migration is volatile.
 
 ---
 
 ###  Issue 1: No Migration Scenarios
 
-**Current:** Uses latest observed year (e.g., 2018) for entire projection.
+The CLI uses annual observed counts through the configured cutoff year.
 
 **Reality:** Migration changes dramatically:
 ```

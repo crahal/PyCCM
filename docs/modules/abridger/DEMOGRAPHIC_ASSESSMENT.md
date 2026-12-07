@@ -10,10 +10,16 @@
 
 The `abridger.py` module implements **age disaggregation** (unabridging) for demographic data using constrained optimization with smoothness penalties. From a demographic perspective, this approach is **methodologically sound** and represents best practices in the field.
 
+### Assigning counts to an abridged projection grid
+
+With `unabridging.enabled: false`, PyCCM maps each reported population, death, birth and gross migration count to the configured age bands. A narrower source group goes entirely into its containing target group. For example, the default 80+ group includes the full 80–84, 85–89 and 90+ census counts. Together those groups contain 801,623 people of reported age in the 2018 census before omission correction. Likewise they contain 81,788 registered deaths and 72,896 census deaths. The paired child death groups 0–1 and 2–4 sum into 0–4 on the standard grid. On finer grids their separate observations retain their original age boundaries.
+
+When a source band crosses a target boundary, only its total is observed. For population and deaths, PyCCM uses the same geography's starting census distribution by sex when it supplies finer detail over the whole source interval. Births use the census population of women at the mother's ages for both sexes of child. Migration can also use an earlier schedule for the same flow. If no detailed reference covers the band, PyCCM allocates a closed interval equally across its individual ages. For an open interval it uses a geometric tail with 60% of its remaining mass carried forward every five years of age. The final open target takes the full residual. The resulting allocations are estimates within the observed bands. Duplicate count rows with the same age limits are additive. Distinct overlapping age bands in a single series require clarification of which rows are subtotals. [Migration age schedules](../migration/MIGRATION_EXPLANATION.md#age-bands-for-international-migration)
+
 ###  Strengths
 1. Uses life table theory for infant age distribution (demographically correct)
 2. Smoothness constraints appropriate for age schedules
-3. Preserves totals exactly (mass conservation)
+3. Offers optional preservation of reported totals after fitting single ages
 4. Handles edge cases well
 5. Different patterns for population vs mortality (demographically aware)
 
@@ -64,6 +70,39 @@ recovers the original death count, even when the fit reached zero at an age.
 ---
 
 ## 2. Smoothness Constraint
+
+### Preserving reported age-band totals
+
+The spline first fits single ages subject to the reported totals. Clipping
+negative fitted values to zero can then inflate a band's sum. This affects
+sparse death counts and births by maternal age in particular. In the bundled
+EEVV data, for example, mid-omission correction gives 91.14 male deaths
+at ages 5–9 in Bogotá in 2008. The historical expansion gives 318.20 deaths
+when its five fitted ages are added back together.
+
+Set `unabridging.preserve_band_totals: true` in an unabridged run to recover
+the reported totals to floating-point precision. Both `unabridge_df` and
+`unabridge_all` accept the same keyword. The option applies to population,
+births, deaths, immigration and emigration after any configured omission
+adjustment and open-age harmonization. The default is `false` for
+reproducibility.
+
+PyCCM adds duplicate reports of the same band within a series, respects
+the prescribed allocations under age five, and allocates from the narrowest
+band outward. It distributes each remaining count in proportion to the
+nonnegative fitted values at the unallocated ages. If every such weight is
+zero, each unallocated age gets an equal share. A reported zero gives zero
+at every age in that band. Unreported gaps between bands receive zero.
+An open-ended group's count passes through. The mode requires finite,
+nonnegative counts and consistent disjoint or nested bands. A partially
+overlapping pair such as 5–9 and 8–12 raises an error, as does a closed
+band extending into the open group.
+
+The DANE workshop's *Estimación de la Población Base* preserves grouped
+census totals when redistributing ages. PyCCM applies this principle to its
+existing spline weights. DANE's full BASEPOP exercise additionally uses
+historical fertility and survival schedules to estimate childhood
+under-registration.
 
 ### What It Does
 ```python
@@ -430,8 +469,7 @@ def add_cohort_consistency_constraints(
 ### Current Method: Constrained Smooth Optimization
 **Pros:**
 - Mathematically rigorous
-- Preserves totals exactly
-- Flexible (handles any aggregation pattern)
+- Can preserve disjoint and nested band totals after clipping
 - Smooth results (low variance)
 
 **Cons:**
@@ -549,7 +587,7 @@ def fit_brass_logit_mortality(ages: List[int], deaths: np.ndarray) -> np.ndarray
 ### What's Working Well 
 - Core mathematical approach is sound
 - Smoothness constraints appropriate
-- Total preservation correct
+- Optional post-fit reconciliation preserves reported band totals
 - Code is well-structured
 
 ### Critical Gaps 

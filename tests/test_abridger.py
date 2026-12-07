@@ -364,6 +364,52 @@ class TestUnabridgeOneGroup:
 class TestUnabridgeDf:
     """Test full DataFrame unabridging"""
 
+    def test_band_preservation_handles_clipped_zeros_duplicates_nesting_and_gaps(self):
+        rows = pd.DataFrame({
+            "VARIABLE": "nacimientos",
+            "EDAD": ["10-14", "15-19", "15-19", "16", "25-29", "30+"],
+            "VALOR": [0., 70., 30., 10., 50., 40.],
+        })
+        result = unabridge_df(rows, series_keys=["VARIABLE"], value_col="VALOR",
+                              preserve_band_totals=True).set_index("EDAD").VALOR
+        assert (result >= 0).all()
+        assert (result.loc["10":"14"] == 0).all()
+        assert result.loc["15":"19"].sum() == pytest.approx(100.)
+        assert result.loc["16"] == 10.
+        assert (result.loc["20":"24"] == 0).all()
+        assert result.loc["25":"29"].sum() == pytest.approx(50.)
+        assert result.loc["30+"] == 40.
+        assert result.sum() == pytest.approx(190.)
+
+    @pytest.mark.parametrize("ages,values,error", [
+        (["5-9", "8-12"], [20., 30.], "partially overlap"),
+        (["5-9", "8+"], [20., 30.], "open-ended age band"),
+        (["80+", "90+"], [20., 30.], "open-ended age band"),
+        (["5-9", "7"], [2., 3.], "Inconsistent reported totals"),
+        (["5-9"], [-1.], "finite nonnegative"),
+        (["5-9"], [np.nan], "finite nonnegative"),
+    ])
+    def test_preservation_rejects_unusable_band_totals(self, ages, values, error):
+        rows = pd.DataFrame({"VARIABLE": "nacimientos", "EDAD": ages, "VALOR": values})
+        with pytest.raises(ValueError, match=error):
+            unabridge_df(rows, series_keys=["VARIABLE"], value_col="VALOR", preserve_band_totals=True)
+
+    def test_preservation_keeps_early_death_and_population_constraints(self):
+        rows = pd.DataFrame([
+            ("defunciones", "0-1", 4.), ("defunciones", "2-4", 3.),
+            ("defunciones", "5-9", 0.), ("defunciones", "10-14", 200.),
+            ("poblacion_total", "0-4", 100.), ("poblacion_total", "1-4", 75.),
+        ], columns=["VARIABLE", "EDAD", "VALOR"])
+        result = unabridge_df(rows, series_keys=["VARIABLE"], value_col="VALOR",
+                              preserve_band_totals=True)
+        deaths = result.query("VARIABLE == 'defunciones'").set_index("EDAD").VALOR
+        population = result.query("VARIABLE == 'poblacion_total'").set_index("EDAD").VALOR
+        assert deaths.loc["0":"1"].sum() == pytest.approx(4.)
+        assert deaths.loc["2":"4"].sum() == pytest.approx(3.)
+        assert deaths.loc["5":"9"].sum() == 0.
+        assert population.loc["0"] == pytest.approx(25.)
+        assert population.loc["1":"4"].sum() == pytest.approx(75.)
+
     def test_open_ages_preserve_group_and_original_row_order(self):
         counts = pd.DataFrame({
             "series": ["B", None, "A", "B", "B", "A"],
@@ -713,7 +759,19 @@ class TestHarmonizeConteosTo90Plus:
 
 class TestUnabridgeAll:
     """Test unified unabridging API"""
-    
+
+    def test_preserves_reported_counts_for_each_migration_direction(self):
+        rows = pd.DataFrame({
+            "VARIABLE": "nacimientos", "EDAD": ["10-14", "15-19", "20-24"],
+            "VALOR": [0., 200., 25.],
+        })
+        result = unabridge_all(df=rows, emi=rows, imi=rows.assign(VALOR=2 * rows.VALOR),
+                               series_keys=["VARIABLE"], preserve_band_totals=True)
+        for kind, expected in (("conteos", 225.), ("emi", 225.), ("imi", 450.)):
+            values = result[kind].set_index("EDAD").VALOR
+            assert values.loc["10":"14"].sum() == 0.
+            assert values.sum() == pytest.approx(expected)
+
     def test_unabridges_all_datasets(self):
         """Test that all three datasets are unabridged"""
         df = pd.DataFrame({

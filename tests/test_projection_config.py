@@ -32,6 +32,7 @@ def test_explicit_timing_must_fit_model(tmp_path, annual, field, value):
 
 
 @pytest.mark.parametrize("options,field", [
+    ({"survival_method": "typo"}, "survival_method"),
     ({"end_year": 2017}, "end_year"),
     ({"flows_latest_year": 0}, "flows_latest_year"),
     ({"death_choices": []}, "death_choices"),
@@ -52,6 +53,11 @@ def test_cutoffs_fit_short_and_shifted_horizons(tmp_path):
     }
     cfg = load(tmp_path, {"projections": {"start_year": 2025, "death_choices": ["midpoint"]}})
     assert cfg["projections"]["last_observed_year_by_death"]["midpoint"] == 2025
+
+
+def test_band_total_reconciliation_requires_single_age_expansion(tmp_path):
+    with pytest.raises(ValueError, match=r"unabridging\.preserve_band_totals"):
+        load(tmp_path, {"unabridging": {"enabled": False, "preserve_band_totals": True}})
 
 
 def test_abridged_age_bins_accept_legacy_forms_and_set_the_step(tmp_path):

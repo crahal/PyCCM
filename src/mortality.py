@@ -209,6 +209,18 @@ def pspline_group_qx(
 # ---------------------------------------------------------------------
 # Abridged period life table (with optional P-spline and Moving Average)
 # ---------------------------------------------------------------------
+def _observed_open_rate(ages, exposure, deaths):
+    """Pool the paired observations back to the nearest positive old-age death count."""
+    open_age = np.nanmax(ages)
+    # Exclude infants and distant ages from a sparse old-age estimate.
+    nearby = (ages == open_age) | (ages >= max(1.0, open_age - 10.0))
+    donors = nearby & (deaths > 0)
+    if not donors.any():
+        return None
+    pooled = ages >= ages[donors].max()
+    return deaths[pooled].sum() / exposure[pooled].sum()
+
+
 def make_lifetable(
     ages,
     population,
@@ -219,11 +231,11 @@ def make_lifetable(
     use_pspline: bool = False,
     pspline_kwargs: Optional[Dict[str, float]] = None,
     use_ma: bool = True,
-    ma_window: int = 5
+    ma_window: int = 5,
+    open_interval_method: str = "legacy",
 ) -> pd.DataFrame:
     """
-    Abridged period life table. No hard failure on Lx monotonicity:
-    the open interval is auto-repaired if needed.
+    Period life table with a final open age group.
     Returns columns: [n, mx, ax, qx, px, lx, dx, Lx, Tx, ex].
 
     Options
@@ -231,8 +243,13 @@ def make_lifetable(
     use_pspline : if True, replace qx with penalized spline graduation.
     use_ma      : if True, replace mx (then qx) with a simple moving-average
                   graduation on log(mx) using a centered window of size `ma_window`.
+    open_interval_method : "legacy" caps final Lx at the preceding interval's
+                  person-years. "observed" uses raw open-age deaths/exposure
+                  when available, with pooling for sparse observations.
     """
     eps = 1e-12  # numerical floor
+    if open_interval_method not in ("legacy", "observed"):
+        raise ValueError("open_interval_method must be 'legacy' or 'observed'")
 
     # 1) Inputs & alignment
     if isinstance(ages, (pd.Index, pd.Series)):
@@ -242,6 +259,11 @@ def make_lifetable(
         "E":   np.asarray(population, float),
         "D":   np.asarray(deaths, float),
     })
+    if open_interval_method == "observed":
+        # A count and its denominator must come from the same observation.
+        # In particular, one sex cannot supply the exposure for the other's deaths.
+        paired = np.isfinite(df["E"]) & (df["E"] > 0) & np.isfinite(df["D"]) & (df["D"] >= 0)
+        df.loc[~paired, ["E", "D"]] = 0.0
     df = (df.groupby("age", as_index=False)
             .sum()
             .sort_values("age")
@@ -258,6 +280,7 @@ def make_lifetable(
     # 2) crude mx
     E = df["E"].to_numpy(float)
     D = df["D"].to_numpy(float)
+    open_rate = _observed_open_rate(df["age"].to_numpy(), E, D) if open_interval_method == "observed" else None
     df["mx"] = np.divide(D, E, out=np.zeros_like(D, dtype=float), where=E > 0)
 
     # --- Optional: moving average smoothing of mx (on log-scale) ---
@@ -328,24 +351,34 @@ def make_lifetable(
 
     # 6) Lx (closed intervals) and open interval via Lω = lω / mω
     df["Lx"] = df["n"] * df["lx"] - (df["n"] - df["ax"]) * df["dx"]
-    df.loc[last, "Lx"] = df.loc[last, "lx"] / max(float(df.loc[last, "mx"]), eps)
-
-    # 7) Repair: enforce L_last ≤ L_prev by increasing m_last if necessary
-    if len(df) >= 2:
-        prev = last - 1
-        if df.loc[last, "Lx"] > df.loc[prev, "Lx"]:
+    if open_rate is not None:
+        df.loc[last, "mx"] = open_rate
+        df.loc[last, "Lx"] = df.loc[last, "lx"] / open_rate
+    else:
+        # Legacy closure also supplies a finite fallback without old-age deaths.
+        df.loc[last, "Lx"] = df.loc[last, "lx"] / max(float(df.loc[last, "mx"]), eps)
+        if len(df) >= 2 and df.loc[last, "Lx"] > df.loc[last - 1, "Lx"]:
             tiny = 1e-9
-            target = max(df.loc[prev, "Lx"] - tiny, tiny)
+            target = max(df.loc[last - 1, "Lx"] - tiny, tiny)
             new_m_last = df.loc[last, "lx"] / target
             df.loc[last, "mx"] = max(float(df.loc[last, "mx"]), float(new_m_last))
             df.loc[last, "Lx"] = df.loc[last, "lx"] / df.loc[last, "mx"]
+        elif len(df) == 1 and open_interval_method == "observed":
+            raise ValueError("Cannot estimate open-age life expectancy without exposure and deaths")
 
     # 8) Tx, ex
     df["Tx"] = df["Lx"][::-1].cumsum()[::-1]
     df["ex"] = df["Tx"] / df["lx"]
+    if open_interval_method == "observed":
+        if open_rate is not None:
+            # This conditional life expectancy is defined even if the radix
+            # survivors underflowed to zero before reaching the open group.
+            df.loc[last, "ex"] = 1.0 / open_rate
+        df.loc[last, "ax"] = df.loc[last, "ex"]
 
     # 9) Soft validations (warnings only)
-    if not df["ax"].between(0, df["n"]).all():
+    bounded = df.iloc[:-1] if open_interval_method == "observed" else df
+    if not bounded["ax"].between(0, bounded["n"]).all():
         warnings.warn("`ax` outside [0,n] for some ages; results may be unreliable.")
     if not df["qx"].between(0, 1).all():
         warnings.warn("`qx` outside [0,1] after clipping; check inputs.")

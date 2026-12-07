@@ -19,12 +19,81 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from abridger import (
     _weights_from_pop_or_geometric,
+    harmonize_abridged_inputs,
     harmonize_migration_to_90plus,
     harmonize_conteos_to_90plus,
     _geom_weights,
     BANDS_70_TO_90,
     BANDS_80_TO_90,
 )
+
+
+def test_abridged_grid_conserves_bundled_census_deaths_and_migration():
+    from data_loaders import load_all_data
+
+    raw = load_all_data(Path(__file__).resolve().parents[1] / "data")["conteos"].dropna(subset=["EDAD"])
+    baseline = raw.loc[(raw["ANO"] == 2018) & raw["VARIABLE"].isin(["poblacion_total", "defunciones"])]
+    baseline = baseline.assign(VALOR_corrected=baseline["VALOR"])
+    emi = raw[raw["VARIABLE"] == "flujo_emigracion"]
+    imi = raw[raw["VARIABLE"] == "flujo_inmigracion"]
+    for width, terminal in [(5, 80), (10, 70)]:
+        bins = [f"{a}-{a + width - 1}" for a in range(0, terminal, width)] + [f"{terminal}+"]
+        counts, out_emi, out_imi = harmonize_abridged_inputs(baseline, emi, imi, bins, 2018)
+        group = ["ANO", "SEXO", "DPTO_NOMBRE", "FUENTE", "VARIABLE"]
+        for before, after, col in [(baseline, counts, "VALOR_corrected"),
+                                   (emi, out_emi, "VALOR"), (imi, out_imi, "VALOR")]:
+            assert set(after["EDAD"]) <= set(bins)
+            pd.testing.assert_series_equal(before.groupby(group)[col].sum(), after.groupby(group)[col].sum(),
+                                           check_dtype=False, rtol=1e-13, atol=1e-11)
+        if terminal == 80:
+            oldest = counts.loc[counts["EDAD"] == "80+"].groupby(["VARIABLE", "FUENTE"])["VALOR_corrected"].sum()
+            assert oldest["poblacion_total", "censo_2018"] == 801623
+            assert oldest["defunciones", "EEVV"] == 81788
+            assert oldest["defunciones", "censo_2018"] == 72896
+            for before, after in [(emi, out_emi), (imi, out_imi)]:
+                years = ["ANO", "SEXO", "EDAD"]
+                pd.testing.assert_series_equal(before.loc[before["ANO"] < 2022].groupby(years)["VALOR"].sum(),
+                                               after.loc[after["ANO"] < 2022].groupby(years)["VALOR"].sum(),
+                                               check_dtype=False, check_exact=True)
+
+
+def test_crossing_bands_use_prior_same_direction_migration_then_census():
+    # The baseline's female 15–19 and 20–24 counts are the reverse of the male
+    # pattern. The sex on birth records identifies the child, while EDAD is maternal.
+    bins = ["0-4", "5-9", "10-14", "15-19", "20-24", "25+"]
+    census = pd.DataFrame({
+        "DPTO_NOMBRE": "A", "FUENTE": "censo_2018", "ANO": 2018, "SEXO": [1, 1, 2, 2],
+        "VARIABLE": "poblacion_total", "EDAD": ["15-19", "20-24"] * 2, "VALOR_corrected": [50, 150, 150, 50],
+    })
+    births = census.iloc[[0]].assign(VARIABLE="nacimientos", FUENTE="EEVV", EDAD="15-24", VALOR_corrected=40)
+    flow = pd.DataFrame({
+        "DPTO_NOMBRE": "total_nacional", "SEXO": 1, "FUENTE": "flows",
+        "ANO": [2018, 2018, 2019, 2020], "EDAD": ["15-19", "20-24", "15-22", "15-22"],
+        "VALOR": [20, 100, 80, 80],
+    })
+    emi = flow.assign(VARIABLE="flujo_emigracion")
+    imi = flow.iloc[[-1]].assign(VARIABLE="flujo_inmigracion")
+    counts, out_emi, out_imi = harmonize_abridged_inputs(pd.concat([census, births]), emi, imi, bins, 2018)
+    np.testing.assert_allclose(counts.loc[counts["VARIABLE"] == "nacimientos", "VALOR_corrected"], [30, 10])
+    # Within 15–22, 2018 emigrants give weights of 20 and 3/5 * 100.
+    np.testing.assert_allclose(out_emi.loc[out_emi["ANO"] == 2020, "VALOR"], [20, 60])
+    # There is no earlier immigration profile. Male census weights are 50 and 3/5 * 150.
+    np.testing.assert_allclose(out_imi["VALOR"], 80 * np.array([50, 90]) / 140)
+
+
+def test_open_ended_fallback_preserves_residual_and_rejects_overlaps():
+    bins = ["0-4", "5-9", "10-14", "15+"]
+    counts = pd.DataFrame({
+        "DPTO_NOMBRE": ["A"], "SEXO": [1], "FUENTE": ["censo_2018"],
+        "ANO": [2018], "VARIABLE": ["poblacion_total"], "EDAD": ["5+"], "VALOR_corrected": [1000],
+    })
+    empty = counts.iloc[:0].rename(columns={"VALOR_corrected": "VALOR"})
+    out, _, _ = harmonize_abridged_inputs(counts, empty, empty, bins, 2018)
+    np.testing.assert_allclose(out["VALOR_corrected"], [400, 240, 360])
+    for band in ("5-9", "0-9"):
+        overlapping = pd.concat([counts, counts.assign(EDAD=band)])
+        with pytest.raises(ValueError, match="Overlapping"):
+            harmonize_abridged_inputs(overlapping, empty, empty, bins, 2018)
 
 
 # =====================================================================

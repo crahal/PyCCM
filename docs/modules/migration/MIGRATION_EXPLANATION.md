@@ -8,14 +8,44 @@
 
 ## Overview
 
-The `migration.py` module processes **internal and international migration data** for demographic projections. It aggregates department-level migration flows to national totals by age and sex, computing net migration rates that feed into cohort-component population projections.
+PyCCM uses annual national immigration and emigration counts by age and sex to project international migration. Three functions serve different purposes.
 
-**Key Function:** `create_migration_frame()` - Single function that does all the work
+- `allocate_net_migration` distributes a national age profile for one sex across departments. The projection CLI calls it every step.
+- `internal_migration_rates` estimates regional exchange rates from an observed origin–destination matrix supplied by the analyst.
+- `create_migration_frame` produces a descriptive national panel of immigration, emigration, population and per-capita net migration rates from `conteos`.
 
-**Input:** `conteos` DataFrame with department-level population and migration flows  
-**Output:** National-level panel with net migration rates by (year, age, sex)
+## How the CLI allocates national migration
 
----
+For each projection interval, age and sex, let $F$ be the interval's net international migration count and $N_d$ the starting population of department $d$. Each department receives $F N_d / \sum_j N_j$. The denominator sums the departmental cohorts once. The separately projected national population can diverge from their sum, particularly where fertility and mortality assumptions vary by department. Using departmental shares preserves the total signed flow in each age–sex cell. The national calculation uses the full $F$.
+
+If an age cohort is empty in every department, net arrivals use the departmental shares of that sex across all ages. Zero flow requires no exposure. Net emigration from an entirely empty cohort or immigration without any exposure for that sex raises an error. For example, if 80% of that sex lives in A and 20% in B, 50 arrivals into a previously empty age cohort give A 40 arrivals and B 10.
+
+For `projections.survival_method: person_years`, the CLI sums the annual counts over the entire interval. The 2018–2023 step includes calendar years 2018 through 2022. When a step crosses `projections.flows_latest_year`, each later year uses the cutoff year's age–sex profile. Missing annual observations before the cutoff contribute zero. A study with a single observed flow schedule can set the cutoff to its year to carry those counts forward.
+
+For `survivorship`, the CLI repeats the allocated starting year's annual counts for the length of the interval. The two methods use the same flow in a one-year step. In both cases, half the interval count enters before the cohort ages and half enters afterwards.
+
+## Age bands for international migration
+
+Starting in 2022, the Colombian immigration and emigration reports use bands 0–17, 18–29, 30–39, 40–49, 50–59, 60–69 and 70+. PyCCM reconciles each annual **gross** flow with the abridged projection grid before taking the difference between immigration and emigration. The bundled 2024 records retain all 67,335 immigrants and 9,907 emigrants across the new age groups. Earlier 2018–21 flows already on the default five-year grid carry through at their reported counts.
+
+When a band spans several projection ages, PyCCM first looks for an earlier, more detailed flow schedule for the same geography, sex, direction and reporting source. It uses the latest schedule with complete coverage and positive counts in that interval. For example, the part of an earlier 15–19 migrant count belonging to a later 0–17 report is estimated as three fifths of that count. The other two fifths contribute to the age weights for the 18–29 report. When earlier migration gives insufficient detail, the starting census age distribution for that sex provides the next reference. With no suitable reference, closed ages receive equal weight per year and open ages use a geometric tail. Each reported band retains its entire count under all three choices. [Abridged age-grid assumptions](../abridger/DEMOGRAPHIC_ASSESSMENT.md#assigning-counts-to-an-abridged-projection-grid)
+
+## Estimating internal migration rates from observed transitions
+
+The DANE *Taller Populorum* internal migration exercise estimates a transition-rate matrix separately for each age, sex and observation interval. Supply counts with destinations in rows, origins in columns, and people who stayed in their origin on the diagonal. The origin and destination labels must identify the same regions. Enter zero for a known zero movement. Resolve missing observations before estimation.
+
+```python
+import pandas as pd
+from migration import internal_migration_rates
+
+counts = pd.DataFrame([[95, 6], [5, 94]], index=["A", "B"], columns=["A", "B"])
+rates = internal_migration_rates(counts, interval_years=1)
+rate_a_to_b = rates.loc["B", "A"]
+```
+
+Let $P$ contain the counts divided by their origin column totals, $h$ be the observed interval in years and $I$ the identity. The midpoint approximation gives $R=(2/h)(P-I)(P+I)^{-1}$. Each column of $R$ sums to zero. Off-diagonal entries are transitions per person-year, and each diagonal is the negative total rate of leaving that origin. A zero origin total, a singular $P+I$, or a negative off-diagonal rate beyond rounding means the counts cannot yield usable rates under this approximation. The Python function raises an error in these cases. For the complete four-region matrices from the workshop, the implementation reproduces the saved R estimates to floating-point precision.
+
+The bundled Colombian `conteos.rds` contains national immigration and emigration totals. Estimating internal exchanges additionally requires observed origin–destination transitions. The DANE international exercise fits a separate multicountry Bayesian model for the national crude migration rate. Applying that model to department cohorts would require a calibrated age–sex distribution and a schedule of national population exposure. [Azose and Raftery (2015)](https://doi.org/10.1007/s13524-015-0415-0)
 
 ## Function Breakdown
 
@@ -534,62 +564,9 @@ Reality: Significant spatial redistribution
 
 ---
 
-**6. Assumes Rates Constant Over Projection**
+**6. Application over time**
 
-**Typical usage:**
-```python
-# Get 2018 rates
-rates_2018 = create_migration_frame(conteos, year=2018)
-
-# Project to 2050 using 2018 rates (assumed constant)
-for year in range(2019, 2051):
-    population[year] += population[year] * rates_2018['net_mig_rate']
-```
-
-**Problem:** Migration rates **change over time**
-
-**Example (Colombia):**
-```
-2015: Small immigration (pre-crisis)
-2018: Large immigration (Venezuela crisis)
-2025: ??? (crisis may end, reverse flows)
-```
-
-**Solution:** Module is fine (processes single year correctly), but **downstream** projections need migration scenarios
-
----
-
-## Use in Cohort-Component Projections
-
-### Typical Workflow
-
-```python
-# 1. Load census/vital stats data
-conteos = pd.read_rds("data/conteos.rds")
-
-# 2. Create migration frame for base year
-mig_2018 = create_migration_frame(conteos, year=2018)
-
-# 3. Extract rates by age-sex
-rates = {}
-for _, row in mig_2018.iterrows():
-    age = row['EDAD']
-    sex = row['SEXO']
-    rates[(age, sex)] = row['net_mig_rate']
-
-# 4. Apply in projection loop
-for year in range(2019, 2051):
-    for age in age_groups:
-        for sex in [1, 2]:
-            # Survivors from previous age/year
-            survivors = pop[age-1, sex, year-1] * survival_rate[age-1, sex]
-            
-            # Add net migrants
-            migrants = pop[age, sex, year-1] * rates[(age, sex)]
-            
-            # Update population
-            pop[age, sex, year] = survivors + migrants
-```
+A descriptive annual rate inherits the population exposure for that year. Analysts who reuse the rate in future years assume its persistence. The projection CLI instead uses the fixed annual count schedule described above.
 
 ---
 
@@ -619,7 +596,7 @@ net_mig_rate[age] = 0.003  # Same for males and females
 
 ---
 
-### Alternative Methods (Not Implemented)
+### Other migration methods
 
 **1. Rogers-Castro Model**
 - Smooth age pattern
@@ -631,10 +608,9 @@ net_mig_rate[age] = 0.003  # Same for males and females
 - Accounts for selection (healthier migrants)
 - **Your code:** Period rates (standard approach)
 
-**3. Origin-Destination Matrices**
-- Full spatial detail
-- Tracks flows between departments
-- **Your code:** Net flows only (simpler, adequate for national projections)
+**3. Origin–destination matrices**
+
+Use `internal_migration_rates` with a complete matrix of transitions and stayers. The CLI's international migration inputs provide national totals by age and sex.
 
 ---
 

@@ -72,6 +72,10 @@ def validate_projection_config(cfg, supplied):
     given = supplied.get("projections", {})
     width = _validate_age_bins(cfg, supplied)
     annual = cfg["unabridging"]["enabled"]
+    if projections["survival_method"] not in ("survivorship", "person_years"):
+        raise ValueError("projections.survival_method must be 'survivorship' or 'person_years'")
+    if not annual and cfg["unabridging"]["preserve_band_totals"]:
+        raise ValueError("unabridging.preserve_band_totals requires unabridging.enabled")
     step = 1 if annual else width
     for key in ("step_years", "period_years"):
         if key in given and projections[key] != step:

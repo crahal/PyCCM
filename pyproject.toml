@@ -22,6 +22,9 @@ dependencies = [
     "shapely>=2.1.2",
 ]
 
+[project.optional-dependencies]
+analysis = ["nbconvert>=7", "ipykernel>=6"]
+
 [project.license]
 text = "MIT"
 [tool.ruff]

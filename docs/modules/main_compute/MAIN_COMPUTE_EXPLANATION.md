@@ -300,7 +300,7 @@ FOR each death_choice in ['EEVV', 'censo_2018', 'midpoint']:
             
             5. Calculate migration flows
                - Net migration by age/sex
-               - Department-to-national ratios
+               - Departmental shares within each age and sex
                - Adjust exposures for mid-period migration
             
             6. Apply mortality improvements
@@ -441,15 +441,14 @@ National TFR target = 1.74
 **Solution:** Add half of net migration to exposures.
 
 ```python
-# Annual net migration by age/sex
+# Example for the historical survivorship method, using one sex's records
 flows_year = min(year, FLOWS_LATEST_YEAR)  # Latest observed flows
 imi_age = imi[(ANO == flows_year)].groupby('EDAD')['VALOR'].sum()
 emi_age = emi[(ANO == flows_year)].groupby('EDAD')['VALOR'].sum()
 net_annual = imi_age - emi_age
 
-# Scale by department/national ratio
-ratio = pop_dept / pop_national  # Department's share of national pop
-net_dept_annual = ratio * net_annual
+# Department populations are indexed by age, with one column per department.
+net_dept_annual = allocate_net_migration(net_annual, populations_by_department)[department]
 
 # For 5-year projection step
 net_period = PERIOD_YEARS * net_dept_annual  # Total over period
@@ -457,6 +456,10 @@ net_period = PERIOD_YEARS * net_dept_annual  # Total over period
 # Adjust exposures (add half, assuming uniform distribution)
 exposure_adj = exposure_start + (net_period / 2.0)
 ```
+
+With `person_years`, the pipeline first adds the observed annual net counts for
+each year covered by the step, carrying the cutoff year's counts forward.
+The departmental shares then allocate that interval total.
 
 **Demographic rationale:** 
 - Migrants are exposed to risk for part of the period

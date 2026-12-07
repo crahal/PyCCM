@@ -19,6 +19,9 @@
 3. **Test Files** - Located in `../tests/` directory
 
 ### For Demographers
+
+The DANE workshop guide covers migration accounting, survival and unabridging options, census-based fertility checks and Lexis diagrams. It includes a worked regional projection and comparisons with the workshop's R engine. [DANE workshop methods](DANE_METHODS.md)
+
 1. **Module Assessments** - See `modules/` directory for demographic evaluations
 2. **[validations_and_fixes/FERTILITY_VALIDATION_SUMMARY.md](validations_and_fixes/FERTILITY_VALIDATION_SUMMARY.md)** - Latest biological validation feature
 

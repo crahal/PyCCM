@@ -33,6 +33,34 @@ The `projections.py` module implements a **theoretically sound cohort-component 
 
 ## Module Overview
 
+### Comparing national projections with DANE
+
+The population plot in `src/figures_static.ipynb` compares the selected sex and projected years with the official national series for Colombia. A departmental plot shows the department's own projection scenarios. The national CSV has one row per age and sex from 2051. Through 2050 it supplies two component counts and their sum for each age and sex. PyCCM checks this identity and reconciles the age-specific counts with the reported all-ages totals. For example, in 2018 the national totals are 23,614,164 males and 24,644,330 females, or 48,258,494 people. These annual benchmarks are independent of the workshop calibration.
+
+In Python, `plot_proj(..., dane_path=...)` can read a reference CSV with the same columns (`ANO`, `SEXO`, `EDAD`, `POPULATION`). A single national series per sex can supply age-specific counts, all-ages rows with a blank `EDAD`, or both. The figure shows the reference only over the calendar years present in the selected projection.
+
+### Following cohorts in the projection output
+
+The Lexis diagram in `src/figures_static.ipynb` follows the same age group forward in time. It adapts the age, period and birth-cohort axes in DANE's *Simulación Lexis* workshop to PyCCM's aggregate counts. For a projection interval of $n$ years, the cell starting in year $t$ at age $a$ contains
+
+$$100\,\frac{P(a+n,t+n)-P(a,t)}{P(a,t)}.$$
+
+Here $a$ is the youngest age in a closed group of width $n$. The diagnostic supports any regular whole-year age grid starting at birth. For example, children aged 0–4 in 2018 are compared with children aged 5–9 in 2023. With ten-year bands, ages 0–9 are instead followed to ages 10–19 ten years later. An annual projection compares adjacent single ages one year apart. Each value measures the percentage change over the **whole interval**. Deaths and net migration can both change the cohort's size. Births entering the projection and movements into the open oldest age group have no comparable starting or ending cohort. Gray cells indicate missing coverage or a zero starting count. The diagonal guides mark constant calendar year minus age and identify approximate birth cohorts within each age group.
+
+Select a single combination of geography, sex, scenario, mortality source and sweep parameters from `all_projections`. The notebook displays its selection and saves `figures/lexis_cohort_change.pdf`. The moving-average window in the title counts age groups. A window of five covers up to 25 years of age on a five-year grid. The following example gives the counts and percentages for one series.
+
+```python
+from lexis import SERIES_COLUMNS, cohort_population_change, plot_lexis_cohort_change
+
+choices = all_projections.query("DPTO_NOMBRE == 'BOGOTA' and Sex == 'T' and scenario == 'mid'")
+selection = choices[SERIES_COLUMNS].drop_duplicates().iloc[[0]]
+series = choices.merge(selection, on=SERIES_COLUMNS, validate="many_to_one")
+changes = cohort_population_change(series)
+ax = plot_lexis_cohort_change(series)
+```
+
+The table reports `year`, `age`, `end_year`, `end_age`, `population_start`, `population_end` and `percent_change`. It includes only age/year pairs present at both endpoints. An observed zero at the end gives a 100% decline when the starting count is positive. Missing counts and zero starting counts return a missing percentage.
+
 ### Core Functions
 
 | Function | Purpose | Lines | Complexity |
@@ -47,6 +75,40 @@ The `projections.py` module implements a **theoretically sound cohort-component 
 ---
 
 ## Detailed Assessment
+
+### Grouped survival and sparse birth observations
+
+With `projections.survival_method: person_years`, the male and female life
+tables use the same age grid, starting at zero and ending in an open group.
+Closed groups span a common whole number of years. For example, starting
+ages 0, 5 and 10 imply two five-year closed groups followed by 10+. Each
+reported closed width in the life-table column `n` must agree with that
+spacing. The open group's nominal `n` does not enter its survival ratio.
+Population and net migration inputs each supply one count per age group.
+
+The method divides observed female and male birth counts by their combined
+total before applying each sex's newborn survival. If four female births and
+zero male births are observed, all projected births for that step receive the
+female newborn survival ratio. Missing age-specific birth counts contribute
+nothing to the totals. When the combined total is zero, each sex receives
+half of projected births.
+
+Under this method, births are the sum of the annual age-specific fertility
+rates multiplied by the woman-years spent at those ages. Each age group's
+woman-years are estimated as the interval length times the mean of its
+starting and ending female populations. This adapts the DANE multiregional
+workshop's use of maternal person-years to PyCCM's age-specific fertility
+schedule. The midpoint calculation includes women entering a fertile age
+group, women leaving it, and the half-period migration adjustments. For
+example, if 100 girls aged 10–14 all survive into an initially empty group
+aged 15–19 over five years, that older group contributes 250 woman-years.
+At an annual rate of 0.10 it accounts for 25 births before newborn survival.
+[IUSSP cohort-component projection lesson](https://papp.iussp.org/sessions/papp101_s10/PAPP101_s10_060_090.html)
+
+The ASFRs estimated from registration data remain annual rates in both
+projection modes. In an abridged projection the selected year's rates apply
+throughout the projection interval. The default `survivorship` method applies
+these rates to the starting female age groups.
 
 ###  **Strength 1: Correct Leslie Matrix Structure**
 
@@ -67,10 +129,13 @@ for i in range(1, k):
 L_FF[-1, -1] = sF_t[-1]
 L_MM[-1, -1] = sM_t[-1]
 
-# Fertility in first row (births from reproductive ages)
-for j, col in enumerate(fert_cols):
-    L_FF[0, col] = p_f * S0_t * births_per_woman[j]
-    L_MF[0, col] = p_m * S0_t * births_per_woman[j]
+# Set annual_rates to zero outside the supplied maternal ages.
+births_per_woman = step * annual_rates
+if survival_method == "person_years":
+    # At this point L_FF contains only the female survival transitions.
+    births_per_woman = (births_per_woman + births_per_woman @ L_FF) / 2
+L_FF[0] = p_f * newborn_F * births_per_woman
+L_MF[0] = p_m * newborn_M * births_per_woman
 ```
 
 **Why this is correct:**

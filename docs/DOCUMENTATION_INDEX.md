@@ -26,6 +26,8 @@
 - 21 prioritized recommendations
 
 ### Latest Features
+
+- [DANE workshop methods and validation](DANE_METHODS.md) covers projection settings, input requirements, regional accounting and the census diagnostics.
 - **[validations_and_fixes/FERTILITY_VALIDATION_SUMMARY.md](validations_and_fixes/FERTILITY_VALIDATION_SUMMARY.md)** - Biological plausibility validation
 - **[validations_and_fixes/API_SIMPLIFICATION_SUMMARY.md](validations_and_fixes/API_SIMPLIFICATION_SUMMARY.md)** - Simplified geometric weights API
 

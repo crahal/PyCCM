@@ -39,7 +39,7 @@ def return_default_config():
             "start_year": 2018, "end_year": 2070, "step_years": 1,
             "death_choices": ["EEVV", "censo_2018", "midpoint"],
             "last_observed_year_by_death": {"EEVV": 2023, "censo_2018": 2018, "midpoint": 2018},
-            "period_years": 1, "flows_latest_year": 2021,
+            "period_years": 1, "flows_latest_year": 2021, "survival_method": "survivorship",
         },
         "fertility": {
             "default_tfr_target": 1.5, "convergence_years": 50,
@@ -69,7 +69,7 @@ def return_default_config():
             ],
             "draws": {"num_draws": 1000, "dist_types": ["uniform","pert","beta","normal"], "label_pattern": "{dist}_draw_{i}"},
         },
-        "unabridging": {"enabled": True},
+        "unabridging": {"enabled": True, "preserve_band_totals": False},
         "filenames": {"asfr": "asfr.csv", "lt_M": "lt_M_t.csv", "lt_F": "lt_F_t.csv", "lt_T": "lt_T_t.csv"},
     }
 

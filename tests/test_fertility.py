@@ -16,7 +16,7 @@ from io import StringIO
 # Add src to path
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from fertility import get_target_params, compute_asfr
+from fertility import get_target_params, compute_asfr, census_pyramid_tfr, validate_asfr
 
 
 # =====================================================================
@@ -669,6 +669,58 @@ class TestValidateASFR:
             validate_asfr(asfr, ages, warnings_only=False)
         
         assert "ASFR validation failed" in str(exc_info.value)
+
+
+def test_abridged_rates_use_years_of_age_for_tfr_validation():
+    bands = [f"{age}-{age+4}" for age in range(15, 50, 5)]
+    single = pd.Series([0.01] * 35, index=range(15, 50))
+    grouped = pd.Series([0.01] * 7, index=bands)
+    for rates in (single, grouped):
+        assert not any("below minimum" in msg for msg in validate_asfr(rates, rates.index))
+    excessive = grouped * 35
+    assert any("exceeds historical maximum" in msg for msg in validate_asfr(excessive, bands))
+
+
+def test_census_fertility_matches_workshop_pyramid_and_mortality_adjustment():
+    # Counts from the 2018 national pyramid in DANE's Populorum fertility exercise.
+    boys = pd.Series({"0-4": 1555605})
+    women = pd.Series({"0-4": 1482176, "15-24": 3838460,
+                       "25-34": 3557762, "35-49": 4492835})
+    result = census_pyramid_tfr(boys, women, q5=0.04)
+    # The first two estimates are printed to six places in the rendered exercise.
+    assert result.iTFR == pytest.approx(1.788575, abs=5e-7)
+    assert result.xTFR == pytest.approx(1.761606, abs=5e-7)
+    assert result.iTFR_plus == pytest.approx(result.iTFR / 0.97)
+    assert result.xTFR_plus == pytest.approx(result.xTFR / 0.97)
+
+
+def test_single_age_and_grouped_census_counts_agree():
+    boys = pd.Series(1.0, index=range(5))
+    women = pd.Series(2.0, index=range(50))
+    single = census_pyramid_tfr(boys, women)
+    grouped = census_pyramid_tfr(pd.Series({"0-4": 5}), pd.Series({
+        "0-4": 10, "15-24": 20, "25-34": 20, "35-49": 30, "90+": 25, np.nan: 5}))
+    pd.testing.assert_series_equal(single, grouped)
+    assert grouped.iTFR == pytest.approx(1.5)
+    assert np.isnan(grouped.iTFR_plus) and np.isnan(grouped.xTFR_plus)
+
+
+@pytest.mark.parametrize("female, message", [
+    ({"0-4": 5, "15-49": 35}, "crosses the boundary"),
+    ({"0-4": 5, "15-24": 10, "25-34": 10}, "cover every age"),
+    ({"0-4": 5, "15-49": 35, "25-34": 10}, "Overlapping"),
+    ({"0-4": np.nan}, "finite, nonnegative"),
+])
+def test_invalid_pyramid_does_not_produce_spurious_fertility(female, message):
+    with pytest.raises(ValueError, match=message):
+        census_pyramid_tfr(pd.Series({"0-4": 5}), pd.Series(female))
+
+
+def test_census_fertility_handles_no_women_and_invalid_mortality():
+    counts = pd.Series({"0-4": 1, "15-24": 0, "25-34": 0, "35-49": 0})
+    assert census_pyramid_tfr(counts, counts).isna().all()
+    with pytest.raises(ValueError, match="q5"):
+        census_pyramid_tfr(counts, counts, q5=1.2)
 
 
 if __name__ == "__main__":

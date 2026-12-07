@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from functools import cache, partial
 from itertools import product
 from typing import Callable, NamedTuple
+import argparse
 import os
 import sys
 import zlib
@@ -38,6 +39,7 @@ from scenario_config import sweep_values
 from mortality import make_lifetable
 from fertility import compute_asfr, get_target_params
 from projections import make_projections
+from migration import allocate_net_migration
 from projection_output import ProjectionOutput
 from data_loaders import (
     load_all_data,
@@ -52,13 +54,23 @@ from helpers import (
 )
 from abridger import (
     unabridge_all,
-    harmonize_migration_to_90plus, harmonize_conteos_to_90plus,
+    harmonize_abridged_inputs, harmonize_migration_to_90plus, harmonize_conteos_to_90plus,
 )
 
 # ------------------------------- Config loading -------------------------------
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 CONFIG_PATH = os.path.join(ROOT_DIR, "config.yaml")
-cli_run_mode = "draws" if sys.argv[1:2] == ["draws"] and __name__ in ("__main__", "__mp_main__") else None
+cli_run_mode = None
+if __name__ in ("__main__", "__mp_main__"):
+    parser = argparse.ArgumentParser(description="Run the PyCCM population projections.")
+    parser.add_argument("run_mode", nargs="?", choices=["draws"], help="override the configured run mode")
+    parser.add_argument("--config", metavar="FILE", help="use this YAML configuration file")
+    args = parser.parse_args()
+    cli_run_mode = args.run_mode
+    if args.config is not None:
+        CONFIG_PATH = os.path.abspath(args.config)
+        if not os.path.isfile(CONFIG_PATH):
+            parser.error(f"configuration file does not exist: {CONFIG_PATH}")
 try:
     CFG, PATHS = _load_config(ROOT_DIR, CONFIG_PATH, run_mode=cli_run_mode)
 except ConfigError as exc:
@@ -74,6 +86,7 @@ DEBUG_MORT = bool(CFG.get("diagnostics", {}).get("mortality_improvements_debug",
 
 # Projections config
 PROJ = CFG["projections"]
+SURVIVAL_METHOD = PROJ["survival_method"]
 START_YEAR = int(PROJ["start_year"])
 END_YEAR = int(PROJ["end_year"])
 DEATH_CHOICES = list(PROJ["death_choices"])
@@ -293,10 +306,9 @@ def _load_supplementaries(paths: dict, *, default_midpoint: float) -> dict:
     mort_path = paths.get("mortality_improvements_csv")
     if mort_path and os.path.exists(mort_path) and os.path.getsize(mort_path) > 0 and len(MORT_PARAMS_BY_DPTO) > 0:
         if os.getpid() == _MAIN_PID:
-            print(f"[mortality] mortality_improvements.csv present at {mort_path}: {len(MORT_PARAMS_BY_DPTO)} DPTO rows loaded.")
-    else:
-        if os.getpid() == _MAIN_PID:
-            print(f"[mortality] No mortality_improvements CSV found (expected at {mort_path}). Using YAML defaults only.")
+            sys.stdout.write(f"[mortality] mortality_improvements.csv present at {mort_path}: {len(MORT_PARAMS_BY_DPTO)} DPTO rows loaded.\n")
+    elif mort_path and os.getpid() == _MAIN_PID:
+        sys.stdout.write(f"[mortality] No mortality_improvements CSV found (expected at {mort_path}). Using YAML defaults only.\n")
 
     tfr_path = paths.get("target_tfr_csv")
     if tfr_path and os.path.exists(tfr_path) and os.path.getsize(tfr_path) > 0:
@@ -305,11 +317,9 @@ def _load_supplementaries(paths: dict, *, default_midpoint: float) -> dict:
         out["target_conv_years"] = conv_years if conv_years else {}
         n_conv = len(conv_years) if conv_years else 0
         if os.getpid() == _MAIN_PID:
-            print(f"[fertility] target_tfr_csv present at {tfr_path}: {len(targets)} targets; custom convergence years for {n_conv} DPTO(s).")
-    else:
-        if os.getpid() == _MAIN_PID:
-            print("[fertility] No target_tfr_csv found (expected at {0}). Defaulting to global target & YAML convergence years."
-                  .format(tfr_path))
+            sys.stdout.write(f"[fertility] target_tfr_csv present at {tfr_path}: {len(targets)} targets; custom convergence years for {n_conv} DPTO(s).\n")
+    elif tfr_path and os.getpid() == _MAIN_PID:
+        sys.stdout.write(f"[fertility] No target_tfr_csv found (expected at {tfr_path}). Defaulting to global target & YAML convergence years.\n")
 
     mid_path = paths.get("midpoints_csv")
     if mid_path and os.path.exists(mid_path) and os.path.getsize(mid_path) > 0:
@@ -322,9 +332,8 @@ def _load_supplementaries(paths: dict, *, default_midpoint: float) -> dict:
             if os.getpid() == _MAIN_PID:
                 print(f"[midpoint] Warning: failed to read midpoints_csv ({e}); default {default_midpoint} will be used for all DPTOs.")
             out["midpoint_weights"] = {}
-    else:
-        if os.getpid() == _MAIN_PID:
-            print(f"[midpoint] No midpoints_csv found (expected at {mid_path}); using default EEVV weight = {default_midpoint} for all DPTOs.")
+    elif mid_path and os.getpid() == _MAIN_PID:
+        sys.stdout.write(f"[midpoint] No midpoints_csv found (expected at {mid_path}); using default EEVV weight = {default_midpoint} for all DPTOs.\n")
     return out
 
 SUPP = _load_supplementaries(PATHS, default_midpoint=DEFAULT_MIDPOINT)
@@ -353,8 +362,7 @@ class UnitStep:
     death_choice: str
     observations: Observations
     population: BySex
-    national_population: BySex
-    migration: BySex
+    interval_migration: BySex
     life_tables: tuple | None
     fertility: FertilityBaseline | None
     national_fertility: FertilityBaseline | None
@@ -388,15 +396,11 @@ def _project_unit(task: UnitStep) -> UnitResult:
     conteos_all_M_n_t, conteos_all_F_n_t = task.observations.births
     conteos_all_M_d_t, conteos_all_F_d_t = task.observations.deaths
 
-    def net_flow(population, national, flow):
-        ratio = _ridx(population, edad_order).div(national.replace(0, np.nan))
-        ratio = ratio.replace([np.inf, -np.inf], np.nan).fillna(1.0)
-        return PERIOD_YEARS * (ratio * flow).fillna(0.0)
-
-    net_M = net_flow(task.population.male, task.national_population.male, task.migration.male)
-    net_F = net_flow(task.population.female, task.national_population.female, task.migration.female)
-    conteos_all_M_p_t = (_ridx(task.population.male, edad_order) + (net_M / 2.0)).clip(lower=1e-9)
-    conteos_all_F_p_t = (_ridx(task.population.female, edad_order) + (net_F / 2.0)).clip(lower=1e-9)
+    net_M, net_F = task.interval_migration
+    # Observed mortality must distinguish an empty cohort from positive exposure.
+    population_floor = 0.0 if SURVIVAL_METHOD == "person_years" else 1e-9
+    conteos_all_M_p_t = (task.population.male + (net_M / 2.0)).clip(lower=population_floor)
+    conteos_all_F_p_t = (task.population.female + (net_F / 2.0)).clip(lower=population_floor)
     life_tables = task.life_tables
     lifetable_output = None
     leslie_output = None
@@ -411,12 +415,14 @@ def _project_unit(task: UnitStep) -> UnitResult:
         exp_F = fill_missing_age_bins(conteos_all_F_p_t, edad_order)
         deaths_M = fill_missing_age_bins(conteos_all_M_d_t, edad_order)
         deaths_F = fill_missing_age_bins(conteos_all_F_d_t, edad_order)
+        open_method = "observed" if SURVIVAL_METHOD == "person_years" else "legacy"
         lt_M_t = make_lifetable(
             deaths_M.index,
             exp_M,
             deaths_M,
             use_ma=task.use_ma,
             ma_window=task.ma_window,
+            open_interval_method=open_method,
         )
         lt_F_t = make_lifetable(
             deaths_F.index,
@@ -424,13 +430,23 @@ def _project_unit(task: UnitStep) -> UnitResult:
             deaths_F,
             use_ma=task.use_ma,
             ma_window=task.ma_window,
+            open_interval_method=open_method,
         )
+        if open_method == "observed":
+            # make_lifetable checks paired deaths and exposure before summing
+            # repeated ages. Keep each sex's pair intact until then.
+            total_ages = deaths_M.index.append(deaths_F.index)
+            total_exposure = np.concatenate((exp_M, exp_F))
+            total_deaths = np.concatenate((deaths_M, deaths_F))
+        else:
+            total_ages, total_exposure, total_deaths = deaths_M.index, exp_M + exp_F, deaths_M + deaths_F
         lt_T_t = make_lifetable(
-            deaths_M.index,
-            exp_M + exp_F,
-            deaths_M + deaths_F,
+            total_ages,
+            total_exposure,
+            total_deaths,
             use_ma=task.use_ma,
             ma_window=task.ma_window,
+            open_interval_method=open_method,
         )
         if lt_M_t is not None and lt_F_t is not None and lt_T_t is not None:
             life_tables = (lt_F_t, lt_M_t)
@@ -447,11 +463,10 @@ def _project_unit(task: UnitStep) -> UnitResult:
     cutoff = LAST_OBS_YEAR.get(death_choice, START_YEAR)
     key = (DPTO, death_choice)
 
-    asfr_df = compute_asfr(
-        conteos_all_F_n_t.index,
-        pd.Series(conteos_all_F_p_t[conteos_all_F_p_t.index.isin(conteos_all_F_n_t.index)]),
-        pd.Series(conteos_all_F_n_t) + pd.Series(conteos_all_M_n_t),
-    ).astype(float)
+    # A birth recorded for one sex still contributes if the other sex has
+    # no row for that maternal age.
+    births_by_age = conteos_all_F_n_t.add(conteos_all_M_n_t, fill_value=0)
+    asfr_df = compute_asfr(births_by_age.index, conteos_all_F_p_t, births_by_age).astype(float)
 
     if year <= cutoff:
         TFR0 = _tfr_from_asfr_df(asfr_df)
@@ -508,6 +523,7 @@ def _project_unit(task: UnitStep) -> UnitResult:
         _ridx(conteos_all_F_p_t, edad_order), _ridx(conteos_all_M_p_t, edad_order),
         asfr, 100000, year, DPTO, death_choice=death_choice,
         mort_improv_F=mort_improv_scalar, mort_improv_M=mort_improv_scalar,
+        survival_method=SURVIVAL_METHOD,
     )
 
     if year + STEP_YEARS > END_YEAR and DPTO == "total_nacional":
@@ -577,7 +593,6 @@ def _project_scenario(conteos, emi, imi, sample_type, distribution=None, draw=No
     initial = {unit: _by_sex(rows) for unit, rows in census.groupby("DPTO_NOMBRE", sort=False, observed=True)}
     initial[national] = _by_sex(census)
     empty_population = _by_sex(census.iloc[:0])
-    national_start = BySex(*(s.reindex(EDAD_ORDER, fill_value=0).astype(float) for s in initial[national]))
 
     @cache
     def observations(unit, choice, observed_year):
@@ -597,7 +612,7 @@ def _project_scenario(conteos, emi, imi, sample_type, distribution=None, draw=No
         return Observations(_by_sex(births), _by_sex(deaths))
 
     @cache
-    def migration(flows_year):
+    def annual_migration(flows_year):
         def by_age(frame, sex):
             rows = frame.loc[(frame["ANO"] == flows_year) & (frame["SEXO"] == sex)]
             return rows.groupby("EDAD")["VALOR"].sum().reindex(EDAD_ORDER, fill_value=0)
@@ -624,28 +639,43 @@ def _project_scenario(conteos, emi, imi, sample_type, distribution=None, draw=No
         for year in range(START_YEAR, END_YEAR + 1, STEP_YEARS):
             observed_year = min(year, LAST_OBS_YEAR["EEVV"]) if choice == "EEVV" else START_YEAR
             latest_national = previous.get(national)
-            denominator = (national_start if latest_national is None else
-                           BySex(*(_ridx(frame.set_index("EDAD")["VALOR_corrected"], EDAD_ORDER)
-                                   for frame in (latest_national.male, latest_national.female))))
-            flow = migration(min(year, FLOWS_LATEST_YEAR))
+            flow = annual_migration(min(year, FLOWS_LATEST_YEAR))
+            if SURVIVAL_METHOD == "person_years":
+                for next_year in range(year + 1, year + PERIOD_YEARS):
+                    annual = annual_migration(min(next_year, FLOWS_LATEST_YEAR))
+                    flow = BySex(flow.male + annual.male, flow.female + annual.female)
 
-            def step(unit):
+            populations = {}
+            for unit in departments + [national]:
                 prior = previous.get(unit)
                 population = (initial.get(unit, empty_population) if prior is None else
                               BySex(*(frame.groupby("EDAD")["VALOR_corrected"].sum()
                                       for frame in (prior.male, prior.female))))
-                if unit == national:
-                    prior = latest_national
+                populations[unit] = BySex(*(_ridx(values, EDAD_ORDER) for values in population))
+            # Allocate each national flow across the actual departmental cohorts.
+            # National and summed departmental population can evolve differently.
+            department_flows = []
+            for sex_index, profile in enumerate(flow):
+                exposures = pd.DataFrame({d: populations[d][sex_index] for d in departments}, index=EDAD_ORDER)
+                department_flows.append(allocate_net_migration(profile, exposures))
+
+            def step(unit):
+                prior = latest_national if unit == national else previous.get(unit)
                 target = unit_targets[unit]
                 if (unit == national and targets is not None and national not in targets
                         and year > LAST_OBS_YEAR.get(choice, START_YEAR)):
                     exposures = (census.loc[census["SEXO"] == 2] if choice != "EEVV" else
                                  pd.concat([previous[d].female for d in departments], ignore_index=True))
                     target = partial(weighted_target, exposures)
+                assigned_flow = flow if unit == national else BySex(*(df[unit] for df in department_flows))
+                if SURVIVAL_METHOD == "survivorship" and PERIOD_YEARS > 1:
+                    # Historically each department repeats its assigned first-year flow.
+                    assigned_flow = BySex(*(profile * PERIOD_YEARS for profile in assigned_flow))
                 return UnitStep(
                     department=unit, year=year, death_choice=choice,
                     observations=observations(unit, choice, observed_year),
-                    population=population, national_population=denominator, migration=flow,
+                    population=populations[unit],
+                    interval_migration=assigned_flow,
                     life_tables=prior.life_tables if prior else None,
                     fertility=prior.fertility if prior else None,
                     national_fertility=latest_national.fertility if latest_national else None,
@@ -668,8 +698,8 @@ def _project_scenario(conteos, emi, imi, sample_type, distribution=None, draw=No
                 national_results.append(latest_national)
             previous = dict(zip(units, results))
             if len(national_results) > 1:
-                # Migration shares and next year's national exposure use every
-                # national row emitted at the preceding step.
+                # Next year's national exposure uses every national row
+                # emitted at the preceding step.
                 previous[national] = latest_national._replace(
                     male=pd.concat([r.male for r in national_results], ignore_index=True),
                     female=pd.concat([r.female for r in national_results], ignore_index=True),
@@ -726,7 +756,7 @@ def _prepare_inputs(conteos):
         rows = conteos.loc[conteos["VARIABLE"] == variable].copy()
         rows["VALOR_withmissing"] = rows["VALOR"]
         rows["VALOR_corrected"] = np.nan
-        if not UNABR and variable == "defunciones":
+        if not UNABR and STEP_YEARS >= 5 and variable == "defunciones":
             rows = _collapse_defunciones_01_24_to_04(rows)
         subsets.append(allocate_and_drop_missing_age(rows))
     return (subsets, conteos.loc[conteos["VARIABLE"] == "flujo_emigracion"].copy(),
@@ -772,10 +802,11 @@ def _execute_task(args, inputs, *, department_pool=None, workers=1, progress=Non
         )
         unabridged = unabridge_all(
             df=df, emi=emi_90, imi=imi_90, series_keys=SERIES_KEYS, conteos_value_col="VALOR_corrected", ridge=1e-6,
+            preserve_band_totals=CFG["unabridging"]["preserve_band_totals"],
         )
         conteos_in, emi_in, imi_in = unabridged["conteos"], unabridged["emi"], unabridged["imi"]
     else:
-        conteos_in, emi_in, imi_in = df, emi, imi
+        conteos_in, emi_in, imi_in = harmonize_abridged_inputs(df, emi, imi, EDAD_ORDER, START_YEAR)
 
     return _project_scenario(conteos_in, emi_in, imi_in, label, dist, label, supp=SUPP,
                              department_pool=department_pool, workers=workers, progress=progress)

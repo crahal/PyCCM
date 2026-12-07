@@ -1,7 +1,7 @@
 # Fertility Module Explanation
 
 ## Overview
-The `fertility.py` module handles **fertility rate calculations** and **target TFR (Total Fertility Rate) parameters** for demographic projections. It contains 2 main functions for computing Age-Specific Fertility Rates (ASFR) and loading projection targets.
+The `fertility.py` module computes age-specific fertility rates (ASFR), reads target total fertility rates (TFR) for projections and estimates recent fertility independently from a census pyramid.
 
 ---
 
@@ -59,6 +59,14 @@ After 2050, TFR stays at 1.0 (replacement level policy)
 
 ### Purpose
 Calculate **Age-Specific Fertility Rates (ASFR)** from population counts and birth counts.
+
+The projection pipeline sums registered boys and girls at every maternal age
+reported for either sex and matches those totals to women of the same age.
+If an age group reports four boys and has no row for girls, it contributes
+four known births. An explicit zero count remains zero. A maternal age
+absent from both birth schedules has no ASFR observation. In the bundled
+2018–2023 EEVV data, 81 department, year and maternal-age combinations
+report births for just one sex, accounting for 80 boys and 53 girls.
 
 ### Formula
 $$\text{ASFR}_a = \frac{\text{Births}_a}{\text{Population}_a}$$
@@ -144,9 +152,13 @@ ASFR₂₅ = 8,000 / 100,000 = 0.08 = 80 per 1000 women
 ```
 
 ### What is TFR?
-**Total Fertility Rate**: Sum of ASFRs across all reproductive ages (typically 15-49).
+Total fertility is the sum of each annual age-specific rate multiplied by the width of its age band. For single ages the width is one, and for ages 15–19 it is five. Both the projection and the plausibility check in `validate_asfr` use this integral.
 
-$$\text{TFR} = \sum_{a=15}^{49} \text{ASFR}_a$$
+$$\text{TFR} = \sum_a n_a\,\text{ASFR}_a$$
+
+The notebook's fertility level and convergence plots integrate the complete maternal age schedule in `all_asfr`. The bundled projections include ages 10–54. Dropping ages 10–14 and 50–54 in the charts would understate the modelled fertility level and its distance from the configured target. The women aged 15–49 used for the census-pyramid estimator below serve a different calculation.
+
+Both plots require one parameter combination per selected scenario and mortality source. For a sweep, filter `all_asfr` on `default_tfr_target`, `improvement_total` and `ma_window` before plotting. The dashed line in the convergence plot shows the selected run's default TFR target when available. Individual departments can have separate target overrides. Use `plot_tfr(asfr, colors, year, fig_path, scenario="mid", death_choice="EEVV")` to set the level chart's scenario and source, or pass them positionally to `plot_tfr_converge(asfr, "mid", "EEVV", fig_path)`.
 
 **Interpretation:**
 - TFR = 2.1 → Replacement level (population stable)
@@ -284,6 +296,29 @@ asfr[age=20] = 0.0    # Silently corrected (may hide issues)
 
 ## Comparison to Standard Demographic Methods
 
+### Census-pyramid estimates of recent fertility
+
+The DANE *Taller Populorum* fertility exercise uses the implied and extended TFR of Hauer and Schmertmann as independent checks on birth registration. These approximate average fertility over the five years before the census. PyCCM exposes both in `census_pyramid_tfr`. The existing projection uses birth records for its observed rates. [Hauer and Schmertmann (2020), *Population Pyramids Yield Accurate Estimates of Total Fertility Rates*](https://doi.org/10.1007/s13524-019-00842-x).
+
+Let $C$ count children aged 0–4 of both sexes, $W$ count women aged 15–49 and $p$ be the proportion of these women aged 25–34. The implied estimate is $7C/W$. The extended estimate is $(10.65-12.55p)C/W$. An optional under-five mortality probability, `q5`, divides each estimate by $1-0.75q_5$. For a life table with survivors at exact ages zero and five, use $q_5=1-l_5/l_0$. Omit this argument if a suitable both-sex probability is unavailable.
+
+The census comparison in `src/figures_static.ipynb` uses the reported counts by department. The example below selects Bogotá. Unknown ages are excluded. Age-specific census coverage errors and migration of young children or women can affect the estimates, particularly at department level.
+
+```python
+from fertility import census_pyramid_tfr
+
+local = conteos.query(
+    "ANO == 2018 and FUENTE == 'censo_2018' and VARIABLE == 'poblacion_total' "
+    "and DPTO_NOMBRE == 'BOGOTA'"
+).dropna(subset=["EDAD"])
+pyramid = local.pivot(index="EDAD", columns="SEXO", values="VALOR")
+estimates = census_pyramid_tfr(pyramid[1], pyramid[2])
+```
+
+Supply **population counts** for one date and geography. The function sums each band's count once. Single ages and five-year groups give identical estimates when they represent the same people. Every contributing age must be covered exactly once with a finite, nonnegative count. Bins that straddle a required boundary raise an error. Zero women aged 15–49 yields missing estimates. A negative extended multiplier indicates a female age composition outside the empirical model's range and yields a missing xTFR. Missing `q5` leaves the two mortality-adjusted estimates empty.
+
+For the workshop's 2018 national example, 3,037,781 children aged 0–4, 11,889,057 women aged 15–49 and 3,557,762 women aged 25–34 give an iTFR of **1.788575** and an xTFR of **1.761606** births per woman.
+
 ### Method 1: This Module (Direct ASFR Calculation)
 **Approach:** Births / Population (with guardrails)
 
@@ -346,13 +381,15 @@ asfr_2018 = compute_asfr(
 
 ### 2. Subnational Comparisons
 ```python
+from helpers import _tfr_from_asfr_df
+
 for dept in departments:
     asfr = compute_asfr(
         ages=fertile_ages,
         population=pop_by_dept[dept],
         births=births_by_dept[dept]
     )
-    tfr = asfr["asfr"].sum()
+    tfr = _tfr_from_asfr_df(asfr)
     print(f"{dept}: TFR = {tfr:.2f}")
 ```
 
@@ -371,7 +408,8 @@ assert (asfr_df["asfr"] >= 0).all(), "Negative ASFR detected!"
 assert (asfr_df["asfr"] <= 0.5).all(), "ASFR > 0.5 (50% rate) unrealistic!"
 
 # Check TFR in plausible range
-tfr = asfr_df["asfr"].sum()
+from helpers import _tfr_from_asfr_df
+tfr = _tfr_from_asfr_df(asfr_df)
 assert 0.5 < tfr < 8.0, f"TFR {tfr:.2f} outside realistic bounds"
 ```
 

@@ -8,7 +8,56 @@ from pathlib import Path
 # Add src to path
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from migration import create_migration_frame, EDAD_ORDER
+from migration import allocate_net_migration, create_migration_frame, EDAD_ORDER, internal_migration_rates
+
+
+def test_allocate_migration_conserves_signed_counts_per_age():
+    population = pd.DataFrame({"A": [20, 0, 80], "B": [80, 0, 20]}, index=["15", "16", "17"])
+    flow = pd.Series([100., -10., 16.], index=["16", "17", "15"])
+    result = allocate_net_migration(flow, population)
+    expected = pd.DataFrame({"A": [3.2, 50., -8.], "B": [12.8, 50., -2.]}, index=population.index)
+    pd.testing.assert_frame_equal(result, expected)
+    pd.testing.assert_series_equal(result.sum(axis=1), flow.reindex(population.index))
+
+
+def test_empty_population_allocates_zero_flows_and_rejects_unallocatable_flows():
+    population = pd.DataFrame({"A": [0., 0.], "B": [0., 0.]})
+    pd.testing.assert_frame_equal(allocate_net_migration(pd.Series([0., 0.]), population), population)
+    with pytest.raises(ValueError, match="without departmental exposure"):
+        allocate_net_migration(pd.Series([0., 1.]), population)
+    population.iloc[0, 0] = 100.
+    with pytest.raises(ValueError, match="net emigration from empty age cohorts"):
+        allocate_net_migration(pd.Series([0., -1.]), population)
+
+
+def test_dane_four_region_transition_rates_and_interval_scaling():
+    # Populorum 2018 male age 1, destination rows, origin columns.
+    regions = list("amrv")
+    counts = pd.DataFrame([[47589, 185, 233, 208], [168, 79393, 709, 322],
+                           [215, 558, 99759, 476], [186, 363, 601, 70709]],
+                          index=regions, columns=regions)
+    rates = internal_migration_rates(counts.iloc[::-1])
+    np.testing.assert_allclose(rates["a"], [-0.011900428640410257, 0.003508895027169743,
+                                            0.004500233298490294, 0.003891300314750235],
+                               atol=1e-15, rtol=0)
+    # Reconstruct the complete observed endpoint transition matrix.
+    generator = rates.to_numpy()
+    identity = np.eye(len(regions))
+    np.testing.assert_allclose(np.linalg.solve(identity - generator/2, identity + generator/2),
+                               counts / counts.sum(), atol=1e-15, rtol=0)
+    np.testing.assert_allclose(rates.sum(), 0., atol=1e-16)
+    pd.testing.assert_frame_equal(2 * internal_migration_rates(counts, interval_years=2), rates)
+
+
+@pytest.mark.parametrize(("counts", "error"), [
+    ([[0, 20], [20, 0]], "singular"),
+    ([[0, 2], [0, 10]], "positive observed exposure"),
+    ([[8, 0, 2], [2, 8, 0], [0, 2, 8]], "negative off-diagonal"),
+    ([[8, 2], [2, np.nan]], "finite and nonnegative"),
+])
+def test_incompatible_internal_migration_counts(counts, error):
+    with pytest.raises(ValueError, match=error):
+        internal_migration_rates(pd.DataFrame(counts))
 
 
 # ============================================================================

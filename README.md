@@ -12,7 +12,7 @@ Population projection pipeline with single-year ages ("unabridged") and joint pa
 > **Entry point:** `src/main_compute.py`  
 > **Config:** `config.yaml` (root)  
 > **Data dir:** `data/` (CSV inputs)  
-> **Outputs:** `results_unabridged/` (default)  
+> **Outputs:** `results/` with the supplied configuration<br>
 > **Status:** Production Ready (211/211 tests passing)
 
 
@@ -68,10 +68,10 @@ From the repo root:
 pip install -e .
 ```
 
-If you don’t have a `pyproject.toml` yet, you can simply install runtime deps manually:
+To run the analysis notebook as well, install the analysis extra in the same environment:
 
 ```bash
-pip install numpy pandas tqdm pyarrow
+python -m pip install -e '.[analysis]'
 ```
 
 ---
@@ -90,7 +90,17 @@ python main_compute.py
 ```
 
 You’ll see logs about detected ranges, tasks, and the global progress bar.  
-Final combined outputs land in `results_unabridged/` (by default).
+Final combined outputs land in the directory selected by `paths.results_dir` (`results/` in the supplied configuration).
+
+### Run the DANE-methods analysis
+
+From the project root, run the following in a Python environment with the project dependencies, nbconvert and ipykernel installed.
+
+```bash
+python src/run_dane_analysis.py
+```
+
+This runs three omission scenarios and three mortality sources, then executes the analysis notebook. Open `results_dane/analysis.ipynb` for the figures and census fertility estimates. CSV and Parquet tables are in `results_dane/tables/` and the eight figure PDFs are in `results_dane/figures/`. To run the projections alone, use `python src/main_compute.py --config config.dane.yaml`. [Study assumptions and validation](docs/DANE_METHODS.md)
 
 ## Configuration
 
@@ -122,6 +132,14 @@ or parameter sweep.
 
 The projection step and period default to one year with unabridging enabled, and
 to the age-band width in abridged mode. Explicit values must match that width.
+Set `projections.survival_method` to `person_years` to project age groups using
+sex-specific life-table person-years. In single-year runs, set
+`unabridging.preserve_band_totals` to `true` to make the smoothed counts add back
+to each reported age band. The defaults are `survivorship` and `false`.
+The methods guide explains both settings, how departmental migration is allocated,
+and how to project a cohort when origin–destination counts are available.
+[DANE workshop methods and validation](docs/DANE_METHODS.md)
+
 The input must contain census population, births, and the selected death sources for
 the starting year. For stochastic runs, `{dist}` and `{i}` distinguish distributions
 and draws in output labels. The command-line `draws` argument selects this mode even

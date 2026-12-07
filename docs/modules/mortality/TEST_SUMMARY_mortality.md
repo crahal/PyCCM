@@ -1,9 +1,6 @@
 # Test Summary: mortality.py
 
-**Date:** October 19, 2025  
-**Total Tests:** 37  
-**Status:**  All Passing (100%)  
-**Execution Time:** 0.80 seconds
+All 44 mortality tests passed on December 7, 2026.
 
 ---
 
@@ -61,14 +58,15 @@
 
 ---
 
-### 6. Make Life Table (11 tests) 
+### 6. Make Life Table (19 tests)
 - Basic life table construction
 - Moving average smoothing
 - P-spline smoothing
 - Life expectancy validation
 - Coale-Demeny ax formula
 - Survivorship monotonicity
-- Lx monotonicity (with auto-repair)
+- Legacy open-group cap on Lx
+- Observed open-age rate, sparse age pooling, and remaining life expectancy when survivorship underflows
 - Tx monotonicity
 - Negative input warnings
 - Zero population handling
@@ -109,7 +107,8 @@
 4. **Mathematical correctness**
    - All standard formulas verified
    - Coale-Demeny infant mortality implemented correctly
-   - Open interval repair maintains monotonicity
+   - The legacy closure caps open-group person-years. The observed closure
+     reproduces exposure divided by deaths as remaining life expectancy.
 
 ###  Test Adjustments Made
 1. **Series name matching:** Parse result has name=0 (column extracted)
@@ -127,7 +126,7 @@
 -  `_difference_matrix` - 5 tests
 -  `_poisson_pspline_fit` - 5 tests
 -  `pspline_group_qx` - 4 tests
--  `make_lifetable` - 11 tests
+-  `make_lifetable` - 19 tests
 -  Integration workflows - 3 tests
 
 **Total Functions:** 6 public + 1 integration
@@ -137,7 +136,7 @@
 
 ## Test Categories
 
-### Unit Tests (32 tests)
+### Unit Tests (41 tests)
 - Individual function testing
 - Mathematical property verification
 - Edge case handling
@@ -148,7 +147,7 @@
 - Realistic data scenarios
 
 ### Property Tests (Implicit)
-- Monotonicity (lx, Lx, Tx decreasing)
+- Monotonic survivors and remaining person-years (lx and Tx)
 - Bounds (0 ≤ qx ≤ 1, ex > 0)
 - Conservation (Σdx ≈ radix)
 - Symmetry (penalty matrix)
@@ -161,7 +160,6 @@
 - Parse/expand: <0.01s (fast)
 - P-spline fit: 0.02-0.05s per call (efficient)
 - Full life table: 0.05-0.10s (fast)
-- All 37 tests: 0.80s (excellent)
 
 **Convergence:**
 - Typical: 10-20 iterations
@@ -276,5 +274,3 @@ pytest tests/test_mortality.py::TestPoissonPsplineFit -v
 # Run with coverage
 pytest tests/test_mortality.py --cov=src/mortality --cov-report=html
 ```
-
-**Result:** 37/37 tests passing (100%) 

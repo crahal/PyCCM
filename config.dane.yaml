@@ -1,0 +1,32 @@
+# Colombian 2018–2070 study using methods adapted from the DANE workshop.
+# Relative paths use the project root. The final step starts in 2069.
+paths:
+  results_dir: ./results_dane/tables
+  # Use the common assumptions below for every department.
+  target_tfr_csv: null
+  midpoints_csv: null
+  mortality_improvements_csv: null
+unabridging:
+  enabled: true
+  preserve_band_totals: true
+projections:
+  survival_method: person_years
+  start_year: 2018
+  end_year: 2069
+  flows_latest_year: 2024
+  death_choices: [EEVV, censo_2018, midpoint]
+fertility:
+  default_tfr_target: 1.45
+  convergence_years: 52
+mortality:
+  improvement_total: 0.25
+  convergence_years: 52
+  ma_window: 5
+runs:
+  mode: no_draws
+  no_draws_tasks:
+    - {sample_type: mid, label: mid_omissions, distribution: null}
+    - {sample_type: low, label: low_omissions, distribution: null}
+    - {sample_type: high, label: high_omissions, distribution: null}
+parallel:
+  processes: 4

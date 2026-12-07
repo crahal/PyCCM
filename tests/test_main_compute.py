@@ -321,11 +321,64 @@ class TestReproducibility:
         assert seed1 != seed3  # Different label → different seed
 
 
+@pytest.fixture(params=["person_years", "survivorship"])
+def abridged_scenario(request, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "src"))
+    import main_compute as model
+
+    ages = ["0-4", "5-9", "10-14", "15-19", "20-24", "25-29", "30-34", "35+"]
+    settings = {"EDAD_ORDER": ages, "START_YEAR": 2018, "END_YEAR": 2018, "STEP_YEARS": 5,
+                "PERIOD_YEARS": 5, "FLOWS_LATEST_YEAR": 2020, "DEATH_CHOICES": ["censo_2018"],
+                "SURVIVAL_METHOD": request.param}
+    for name, value in settings.items():
+        monkeypatch.setattr(model, name, value)
+    rows = []
+    for department, size in [("A", 100.), ("B", 300.)]:
+        for sex in (1, 2):
+            for age in ages:
+                population = 0. if age == "0-4" else size
+                rows.append((department, sex, age, "poblacion_total", "censo_2018", population))
+            rows.append((department, sex, "35+", "defunciones", "censo_2018", size / 10))
+        for sex, age, count in [(1, "10-14", 3), (2, "15-19", 4), (1, "20-24", 1),
+                                (2, "20-24", 2), (1, "25-29", 0)]:
+            rows.append((department, sex, age, "nacimientos", "EEVV", count))
+    counts = pd.DataFrame(rows, columns=["DPTO_NOMBRE", "SEXO", "EDAD", "VARIABLE", "FUENTE",
+                                         "VALOR_corrected"]).assign(ANO=2018)
+    columns = ["ANO", "SEXO", "VALOR"]
+    # 2019 is missing. 2020 is the configured cutoff, so 2021's records are excluded.
+    imi = pd.DataFrame([(2018, 1, 4), (2018, 2, 10), (2020, 1, 8), (2020, 2, 20),
+                        (2021, 1, 500)], columns=columns).assign(EDAD="5-9")
+    emi = pd.DataFrame([(2018, 1, 1), (2018, 2, 2), (2020, 1, 2), (2020, 2, 3)],
+                       columns=columns).assign(EDAD="5-9")
+    return request.param, model._project_scenario(counts, emi, imi, "mid")
+
+
+def test_migration_counts_over_abridged_intervals(abridged_scenario):
+    method, frames = abridged_scenario
+    # Person-years mode sums 2018, an empty 2019, and three repeats of 2020.
+    # The historical method uses five copies of 2018.
+    expected = {"M": 3 + 3 * 6, "F": 8 + 3 * 17} if method == "person_years" else {"M": 15, "F": 40}
+    projected = frames["projections"].query("EDAD == '5-9'").set_index(["DPTO_NOMBRE", "Sex"]).VALOR_corrected
+    for sex, net in expected.items():
+        # No children aged 0–4 advance into this group. Only the second half
+        # of migration is still in the receiving age group at the end.
+        for unit, share in [("A", .25), ("B", .75), ("total_nacional", 1.)]:
+            assert projected.loc[unit, sex] == pytest.approx(net * share / 2, abs=2e-9)
+
+
+def test_asfr_keeps_observed_births_of_either_sex(abridged_scenario):
+    _, frames = abridged_scenario
+    rates = frames["asfr"].query("DPTO_NOMBRE == 'A'").set_index("EDAD")
+    assert rates.births.to_dict() == {"10-14": 3, "15-19": 4, "20-24": 3, "25-29": 0}
+    np.testing.assert_allclose(rates.asfr, rates.births / 100)
+
+
 class TestMortalityIntegration:
     """Integration tests for mortality calculations."""
 
-    @pytest.mark.parametrize("explicit_national", [False, True], ids=["departments", "national-input"])
-    def test_department_survival_and_output_parity_across_worker_counts(self, tmp_path, explicit_national):
+    @pytest.mark.parametrize("explicit_national,person_years", [(False, False), (True, False), (False, True)],
+                             ids=["departments", "national-input", "person-years-and-band-totals"])
+    def test_department_survival_and_output_parity_across_worker_counts(self, tmp_path, explicit_national, person_years):
         import pyreadr
 
         # Run the CLI with its own config, input and results directories.
@@ -335,7 +388,9 @@ class TestMortalityIntegration:
         for module in src.glob("*.py"):
             shutil.copyfile(module, script_dir / module.name)
         (tmp_path / "config.yaml").write_text(
+            f"unabridging:\n  preserve_band_totals: {str(person_years).lower()}\n"
             "projections:\n  end_year: 2019\n  death_choices: [censo_2018]\n"
+            f"  survival_method: {'person_years' if person_years else 'survivorship'}\n"
             "mortality:\n  improvement_total: 0\n"
             "parallel: {processes: 1}\n"
             "runs:\n  no_draws_tasks:\n"
@@ -353,9 +408,19 @@ class TestMortalityIntegration:
                     rows.append((department, sex, age, "defunciones", "censo_2018", deaths))
                 rows.append((department, sex, "25", "nacimientos", "EEVV", 20.0))
         counts = pd.DataFrame(rows, columns=["DPTO_NOMBRE", "SEXO", "EDAD", "VARIABLE", "FUENTE", "VALOR"])
+        if person_years:
+            # Male terminal deaths lack exposure. Male age 89 supplies a fallback,
+            # while the female terminal observation can support a combined rate.
+            male_tail = (counts.DPTO_NOMBRE == "A") & (counts.SEXO == 1) & (counts.EDAD == "90+")
+            counts.loc[male_tail & counts.VARIABLE.eq("poblacion_total"), "VALOR"] = 0.
+            counts.loc[male_tail & counts.VARIABLE.eq("defunciones"), "VALOR"] = 7.
+            counts.loc[len(counts)] = ("A", 1, "89", "poblacion_total", "censo_2018", 200.)
+            counts.loc[len(counts)] = ("A", 1, "89", "defunciones", "censo_2018", 20.)
         if explicit_national:
             national = counts[counts["DPTO_NOMBRE"] == "A"].assign(DPTO_NOMBRE="total_nacional")
             counts = pd.concat([counts, national], ignore_index=True)
+        # Both departments have an empty age-85 cohort and equal female totals.
+        counts.loc[len(counts)] = ("total_nacional", 2, "85", "flujo_inmigracion", "registro", 100.)
         counts["ANO"] = 2018
         counts["DPTO_CODIGO"] = counts["DPTO_NOMBRE"]
         counts["OMISION"] = np.nan
@@ -368,6 +433,11 @@ class TestMortalityIntegration:
         results = tmp_path / "results"
         life_tables = pd.read_parquet(results / "all_lifetables.parquet")
         projections = pd.read_parquet(results / "all_projections.parquet")
+        if person_years:
+            tail = life_tables.query("DPTO_NOMBRE == 'A' and EDAD == '90+' and scenario == 'mid'").set_index("Sex")
+            assert tail.loc["M", "mx"] == pytest.approx(20 / 200)
+            assert tail.loc["F", "mx"] == pytest.approx(1 / 1000)
+            assert tail.loc["T", "mx"] == pytest.approx(1 / 1000)
         # Every configured serial scenario must be written exactly once.
         assert set(projections.scenario) == {"mid", "low"}
         sizes = projections.groupby(["scenario", "DPTO_NOMBRE", "year", "Sex", "EDAD"]).size()
@@ -378,10 +448,17 @@ class TestMortalityIntegration:
             infant = life_tables.query("DPTO_NOMBRE == @department and Sex == 'F' and EDAD == '0'").iloc[0]
             assert infant.mx == pytest.approx(count / 1000)
             female = projections.query("DPTO_NOMBRE == @department and Sex == 'F' and scenario == 'mid'")
+            # Half of the allocated arrivals appear at age 85 at the end of the step.
+            arrivals = female.query("year == 2019 and EDAD == '85'").population.unique().item()
+            assert arrivals == pytest.approx(50. if department == "total_nacional" else 25.)
             newborns = female.query("year == 2019 and EDAD == '0'").population.unique().item()
             yearlings = female.query("year == 2020 and EDAD == '1'").population.unique().item()
             previous_copies = national_copies if department == "total_nacional" else 1
-            assert yearlings == pytest.approx(previous_copies * newborns * infant.px)
+            survival = infant.px
+            if person_years:
+                second_age = life_tables.query("DPTO_NOMBRE == @department and Sex == 'F' and EDAD == '1'").iloc[0]
+                survival = second_age.Lx / infant.Lx
+            assert yearlings == pytest.approx(previous_copies * newborns * survival)
 
         # Two scenarios fill two workers. With four workers, departments can run in parallel.
         config = tmp_path / "config.yaml"
@@ -393,9 +470,10 @@ class TestMortalityIntegration:
         env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(tmp_path), os.environ.get("PYTHONPATH", "")))}
         for workers in (2, 4):
             output = tmp_path / f"results-{workers}"
-            config.write_text(serial_config.replace("processes: 1", f"processes: {workers}")
-                              + f"paths: {{results_dir: ./{output.name}}}\n")
-            subprocess.run([sys.executable, str(script_dir / "main_compute.py")],
+            worker_config = tmp_path / "alternative.yaml"
+            worker_config.write_text(serial_config.replace("processes: 1", f"processes: {workers}")
+                                     + f"paths: {{results_dir: ./{output.name}}}\n")
+            subprocess.run([sys.executable, str(script_dir / "main_compute.py"), "--config", str(worker_config)],
                            cwd=tmp_path, env=env, check=True, timeout=60)
             for name in ("all_lifetables", "all_asfr", "all_projections", "all_leslie_matrices"):
                 assert (output / f"{name}.csv").read_bytes() == (results / f"{name}.csv").read_bytes()

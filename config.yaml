@@ -4,7 +4,7 @@
 paths:
   # Base directories for inputs and outputs.
   data_dir: "./data"
-  results_dir: "./alejandros_results"
+  results_dir: "./results"
   # Optional per-DPTO target TFR overrides; falls back to fertility.default_tfr_target.
   target_tfr_csv: "./data/target_tfrs.csv"
   # Optional per-DPTO midpoint weights for EEVV vs censo; falls back to midpoints.default_eevv_weight.
@@ -26,8 +26,12 @@ maintenance:
 unabridging:
   # If true, expand 5-year ages to single-year with smoothing.
   enabled: true
+  # Reconcile the smoothed single ages to their reported age-band totals.
+  preserve_band_totals: false
 
 projections:
+  # person_years uses sex-specific stationary-population survival ratios.
+  survival_method: survivorship
   # Projection horizon (inclusive start; produces end_year + 1).
   start_year: 2018
   end_year: 2069  # note this will produce projections to end_year + 1
@@ -78,7 +82,7 @@ midpoints:
 mortality:
   # Apply moving-average smoothing to life-table inputs.
   use_ma: true
-  # Window length (years) for the moving average.
+  # Moving-average window length in age groups.
   ma_window: 5
   # Long-run death-rate reduction fraction; CSV can override per DPTO.
   improvement_total: 0.2  # default if DPTO missing in CSV

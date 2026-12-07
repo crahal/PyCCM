@@ -132,7 +132,7 @@ def _solve_smooth(A: np.ndarray, b: np.ndarray, n: int, ridge: float = 1e-6) -> 
 # ----------------------------- Core unabridging -----------------------------
 
 
-def _under_five_points(constraints, age_weights):
+def _allocate_nested_bands(constraints, age_weights):
     """Allocate nested totals from the narrowest reported band outwards."""
     totals = {}
     for lo, hi, count in constraints:
@@ -198,7 +198,7 @@ def _apply_infant_adjustment(constraints: List[Tuple[int,int,float]],
     if person_years is None and death_bands:
         # The census gives grouped exposures. Respect all observed totals and
         # start with equal exposure only within the ages still unresolved.
-        provisional = _under_five_points(early, dict.fromkeys(range(5), 1.0))
+        provisional = _allocate_nested_bands(early, dict.fromkeys(range(5), 1.0))
         # When age zero is known (directly or by difference), survival to age
         # one cancels from the relative weights for ages 1–4.
         if (any((lo, hi) in ((0, 0), (1, 4)) for lo, hi, _ in early)
@@ -210,7 +210,7 @@ def _apply_infant_adjustment(constraints: List[Tuple[int,int,float]],
             lx = default_survivorship_0_to_5()
         person_years = nLx_1year(lx, a0=a0)
 
-    points = _under_five_points(early, person_years)
+    points = _allocate_nested_bands(early, person_years)
     older = [(lo, hi, v) for lo, hi, v in constraints if hi is None or hi > 4]
     return older + [(age, age, count) for age, count in points.items()]
 
@@ -269,12 +269,28 @@ def _early_death_bands(work, keys, value_col):
     return result
 
 
+def _nested_constraints(constraints):
+    """Combine duplicate reports and check that each band is disjoint or nested."""
+    totals = {}
+    for lo, hi, total in constraints:
+        totals[lo, hi] = totals.get((lo, hi), 0.0) + total
+    active = []
+    for lo, hi in sorted(totals, key=lambda band: (band[0], -band[1])):
+        while active and lo > active[-1][1]:
+            active.pop()
+        if active and hi > active[-1][1]:
+            left, right = active[-1]
+            raise ValueError(f"Age bands {left}–{right} and {lo}–{hi} partially overlap")
+        active.append((lo, hi))
+    return [(lo, hi, value) for (lo, hi), value in totals.items()]
+
+
 def _unabridge_one_group(g: pd.DataFrame,
                          series_keys: List[str],
                          variable: str,
                          value_col: str,
                          ridge: float = 1e-6, *, person_years=None, death_bands=(),
-                         first_row=None) -> pd.DataFrame:
+                         first_row=None, preserve_band_totals=False) -> pd.DataFrame:
     """
     Return single-year rows for one (series_keys) group.
     
@@ -302,13 +318,19 @@ def _unabridge_one_group(g: pd.DataFrame,
         for lo, hi, total in zip(g["EDAD_MIN"], g["EDAD_MAX"], g[value_col])
         if pd.notna(hi)
     ]
+    if preserve_band_totals:
+        open_starts = g.loc[g["EDAD_MAX"].isna(), "EDAD_MIN"].dropna().unique()
+        if len(open_starts) > 1 or (len(open_starts) and any(hi >= open_starts[0] for _, hi, _ in cons)):
+            raise ValueError("An open-ended age band overlaps another reported band")
     if not cons:
         return pd.DataFrame(columns=[*series_keys, "EDAD", value_col])
 
 
     if variable == "defunciones" and death_bands:
         cons = [row for row in cons if row[1] > 4] + death_bands
-    else:
+    if preserve_band_totals:
+        cons = _nested_constraints(cons)
+    if variable == "poblacion_total":
         cons = _apply_infant_adjustment(
             cons, variable=variable, person_years=person_years, death_bands=death_bands
         )
@@ -332,11 +354,15 @@ def _unabridge_one_group(g: pd.DataFrame,
         b[i] = total
     x = _solve_smooth(A, b, n=len(ages), ridge=ridge)
 
-    if variable == "defunciones" and death_bands:
+    if preserve_band_totals:
+        fitted = dict(zip(ages, x))
+        counts = _allocate_nested_bands(finite_bands, fitted)
+        x = np.array([counts.get(age, 0.0) for age in ages])
+    elif variable == "defunciones" and death_bands:
         # Clipping a negative spline estimate can inflate a whole band's deaths.
         # Keep the fitted shape within each reported total used by the life table.
         fitted = {age: x[age - lo_support] for age in ages if age <= 4}
-        for age, count in _under_five_points(death_bands, fitted).items():
+        for age, count in _allocate_nested_bands(death_bands, fitted).items():
             x[age - lo_support] = count
     
     if first_row is None:
@@ -353,7 +379,8 @@ def unabridge_df(df: pd.DataFrame,
                  series_keys: Iterable[str] = SERIES_KEYS_DEFAULT,
                  value_col: str = "VALOR_corrected",
                  ridge: float = 1e-6,
-                 life_table: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+                 life_table: Optional[pd.DataFrame] = None, *,
+                 preserve_band_totals: bool = False) -> pd.DataFrame:
     """
     Unabridge a conteos-like DataFrame using 'value_col' for counts.
     Returns a DataFrame with the same series keys and EDAD as single-year strings.
@@ -369,6 +396,8 @@ def unabridge_df(df: pd.DataFrame,
         with an age column. Otherwise, when matching deaths are present, estimate
         person-years from the reported death bands and provisional census exposures.
         Series without complete under-five mortality data use the illustrative table.
+    preserve_band_totals : Rescale the clipped fit within disjoint or nested
+        reported bands, assigning zero to gaps in the reported age support.
     
     Notes
     -----
@@ -385,6 +414,10 @@ def unabridge_df(df: pd.DataFrame,
     work["EDAD_MIN"] = parsed.apply(lambda t: t[0])
     work["EDAD_MAX"] = parsed.apply(lambda t: t[1])
     work = collapse_convention2(work)
+    if preserve_band_totals:
+        values = work.loc[work["EDAD_MIN"].notna(), value_col].to_numpy(dtype=float)
+        if not np.isfinite(values).all() or (values < 0).any():
+            raise ValueError("Preserving age-band totals requires finite nonnegative reported counts")
 
 
     match_keys = [key for key in series_keys if key != "VARIABLE"]
@@ -418,7 +451,7 @@ def unabridge_df(df: pd.DataFrame,
         bands = death_bands.get(_series_key(first, match_keys), ()) if death_bands else ()
         out = _unabridge_one_group(g, series_keys, variable=str(var), value_col=value_col,
                                    ridge=ridge, person_years=person_years, death_bands=bands,
-                                   first_row=first)
+                                   first_row=first, preserve_band_totals=preserve_band_totals)
         if not out.empty:
             outputs.append(out)
 
@@ -743,6 +776,120 @@ def harmonize_conteos_to_90plus(
 # ----------------------------- Public API -----------------------------
 
 
+def _age_interval(label):
+    """Half-open age interval, using infinity for the final open age band."""
+    lo, hi = parse_edad(label)
+    if lo is None:
+        raise ValueError(f"Unrecognized age label {label!r} in abridged counts")
+    return lo, np.inf if hi is None else hi + 1
+
+
+def _age_profile(series):
+    """Collapse duplicate counts, retaining disjoint, ordered age intervals."""
+    counts = {}
+    for label, value in series.items():
+        bounds = _age_interval(label)
+        if not np.isfinite(value) or value < 0:
+            raise ValueError(f"Expected finite nonnegative counts for ages {label}")
+        counts[bounds] = counts.get(bounds, 0.0) + value
+    profile = sorted((lo, hi, amount) for (lo, hi), amount in counts.items())
+    if any(b[0] < a[1] for a, b in zip(profile, profile[1:])):
+        raise ValueError("Overlapping reported age bands within the same series have ambiguous totals")
+    return profile
+
+
+def _interval_fraction(lo, hi, left, right):
+    """Share of one band's count inside an intersecting half-open interval."""
+    if np.isinf(hi):
+        # Extend the existing migration-tail assumption of 0.60 per five years
+        # to any grid width. The last open target receives the entire residual.
+        return 0.60 ** ((left - lo) / 5) - 0.60 ** ((right - lo) / 5)
+    return (right - left) / (hi - lo)
+
+
+def _reference_shares(parts, profiles):
+    """Use the first positive reference that covers and subdivides the source."""
+    start, end = parts[0][0], parts[-1][1]
+    for profile in profiles:
+        donors = [(lo, hi, value) for lo, hi, value in profile if lo < end and hi > start]
+        if (len(donors) < 2 or donors[0][0] > start or donors[-1][1] < end
+                or any(a[1] != b[0] for a, b in zip(donors, donors[1:]))):
+            continue
+        amounts = np.zeros(len(parts))
+        for i, (left, right) in enumerate(parts):
+            for lo, hi, value in donors:
+                a, b = max(lo, left), min(hi, right)
+                if a < b:
+                    amounts[i] += value * _interval_fraction(lo, hi, a, b)
+        if amounts.sum() > 0:
+            return amounts / amounts.sum()
+    return np.array([_interval_fraction(start, end, left, right) for left, right in parts])
+
+
+def harmonize_abridged_inputs(conteos, emi, imi, age_order, census_year):
+    """Put corrected stocks, deaths, births and gross migration on the projection grid.
+
+    Aggregate finer reported counts exactly. When a source band must be split,
+    first use a more detailed earlier schedule from that migration series, then
+    the starting census age distribution. Births use women's census exposures.
+    Retain only the maternal ages covered by each reported birth schedule.
+    """
+    bins = [_age_interval(label) for label in age_order]
+    if (not bins or bins[0][0] != 0 or not np.isinf(bins[-1][1])
+            or any(a[1] != b[0] for a, b in zip(bins, bins[1:]))):
+        raise ValueError("The target age grid must cover every age from birth through a final open interval")
+    census = conteos.loc[(conteos["VARIABLE"] == "poblacion_total") &
+                         (conteos["FUENTE"] == "censo_2018") & (conteos["ANO"] == census_year)]
+    population = {}
+    for (unit, sex), rows in census.groupby(["DPTO_NOMBRE", "SEXO"], observed=True):
+        population[unit, sex] = _age_profile(rows.set_index("EDAD")["VALOR_corrected"])
+    # Add departmental exposures on their union of age boundaries. This also
+    # supplies a national reference when departments report different bands.
+    for sex, rows in census.loc[census["DPTO_NOMBRE"] != "total_nacional"].groupby("SEXO", observed=True):
+        profiles = [population[unit, sex] for unit in rows["DPTO_NOMBRE"].unique()]
+        edges = sorted({x for profile in profiles for lo, hi, _ in profile for x in (lo, hi)})
+        national = []
+        for a, b in zip(edges, edges[1:]):
+            amounts = [v * _interval_fraction(lo, hi, a, b) for p in profiles for lo, hi, v in p
+                       if lo <= a and b <= hi]
+            if amounts:
+                national.append((a, b, sum(amounts)))
+        population["total_nacional", sex] = national
+
+    def regroup(frame, value_col, migration):
+        keys = ["DPTO_NOMBRE", "SEXO", "VARIABLE", "FUENTE", "ANO"]
+        if frame.empty or frame["EDAD"].isin(age_order).all():
+            return frame.copy()
+        history = {}
+        output = []
+        # Earlier observed migration supplies age detail only when available
+        # for the same geography, sex, direction and reporting source.
+        ordered = frame.sort_values("ANO", kind="stable") if migration else frame
+        for key, rows in ordered.groupby(keys, sort=False, dropna=False, observed=True):
+            unit, sex, variable, _, year = key
+            profile = _age_profile(rows.set_index("EDAD")[value_col])
+            past = history.setdefault(key[:-1], []) if migration else []
+            reference_sex = 2 if variable == "nacimientos" else sex
+            census_profile = population.get((unit, reference_sex), ())
+            references = [*reversed(past), census_profile] if year >= census_year else list(reversed(past))
+            counts = {}
+            for lo, hi, amount in profile:
+                indices = [i for i, (left, right) in enumerate(bins) if left < hi and right > lo]
+                if len(indices) == 1:
+                    idx = indices[0]
+                    counts[idx] = counts.get(idx, 0.0) + amount
+                else:
+                    parts = [(max(lo, bins[i][0]), min(hi, bins[i][1])) for i in indices]
+                    for i, w in zip(indices, _reference_shares(parts, references)):
+                        counts[i] = counts.get(i, 0.0) + amount * w
+            if migration:
+                past.append(profile)
+            output.extend((*key, age_order[i], v) for i, v in counts.items())
+        return pd.DataFrame.from_records(output, columns=[*keys, "EDAD", value_col])
+
+    return regroup(conteos, "VALOR_corrected", False), regroup(emi, "VALOR", True), regroup(imi, "VALOR", True)
+
+
 def unabridge_all(*,
                   df: pd.DataFrame,
                   emi: pd.DataFrame,
@@ -750,7 +897,8 @@ def unabridge_all(*,
                   series_keys: Iterable[str] = SERIES_KEYS_DEFAULT,
                   conteos_value_col: str = "VALOR_corrected",
                   ridge: float = 1e-6,
-                  life_table: Optional[pd.DataFrame] = None) -> Dict[str, pd.DataFrame]:
+                  life_table: Optional[pd.DataFrame] = None,
+                  preserve_band_totals: bool = False) -> Dict[str, pd.DataFrame]:
     """
     Unabridge DataFrames for analysis. 
     
@@ -763,6 +911,7 @@ def unabridge_all(*,
     conteos_value_col : Column name for counts in 'df' (default 'VALOR_corrected').
     ridge : Ridge regularization for smoothing (default 1e-6).
     life_table : Optional single-year life table for the population series in df.
+    preserve_band_totals : Preserve closed-band totals for counts and both migration flows.
 
     Returns
     -------
@@ -785,6 +934,7 @@ def unabridge_all(*,
         value_col=conteos_value_col,
         ridge=ridge,
         life_table=life_table,
+        preserve_band_totals=preserve_band_totals,
     )
 
 
@@ -804,8 +954,10 @@ def unabridge_all(*,
     imi_p = _prep_mig(imi, "flujo_inmigracion")
 
 
-    emi_un = unabridge_df(emi_p, series_keys=series_keys, value_col="VALOR", ridge=ridge)
-    imi_un = unabridge_df(imi_p, series_keys=series_keys, value_col="VALOR", ridge=ridge)
+    emi_un = unabridge_df(emi_p, series_keys=series_keys, value_col="VALOR", ridge=ridge,
+                          preserve_band_totals=preserve_band_totals)
+    imi_un = unabridge_df(imi_p, series_keys=series_keys, value_col="VALOR", ridge=ridge,
+                          preserve_band_totals=preserve_band_totals)
 
 
     return {"conteos": conteos_un, "emi": emi_un, "imi": imi_un}
@@ -830,4 +982,5 @@ __all__ = [
     "save_unabridged",
     "harmonize_migration_to_90plus",
     "harmonize_conteos_to_90plus",
+    "harmonize_abridged_inputs",
 ]

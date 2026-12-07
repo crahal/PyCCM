@@ -458,6 +458,53 @@ class TestMakeLifetable:
         # lx should decrease
         lx = lt['lx'].values
         assert np.all(np.diff(lx) <= 0)
+
+    @pytest.mark.parametrize("use_ma", [False, True])
+    def test_observed_open_interval_uses_all_remaining_person_years(self, use_ma):
+        # Female ages 99 and 100+ in the DANE workshop's D&P mortality example.
+        table = make_lifetable([99, 100], [1593, 5546], [439, 1083],
+                               use_ma=use_ma, open_interval_method="observed")
+        tail = table.loc[100]
+        assert tail.mx == pytest.approx(1083 / 5546)
+        assert tail.qx == 1 and tail.px == 0
+        assert tail.ex == pytest.approx(5546 / 1083)
+        assert tail.ax == pytest.approx(tail.ex)
+        assert tail.Lx == pytest.approx(tail.lx * tail.ex)
+        assert tail.Tx == tail.Lx
+        assert tail.Lx > table.loc[99, "Lx"]
+
+    def test_observed_open_interval_pools_nearest_usable_ages(self):
+        table = make_lifetable([0, 80, 85, 90], [100, 100, 300, 200], [10, 40, 50, 0],
+                               open_interval_method="observed")
+        assert table.loc[90, "mx"] == pytest.approx(50 / (300 + 200))
+        assert table.loc[90, "ex"] == pytest.approx(10)
+
+    def test_observed_open_rate_defines_life_expectancy_when_survivorship_underflows(self):
+        ages = np.arange(91)
+        exposure = np.full(91, 10.)
+        deaths = np.full(91, 40.)
+        deaths[-1] = 5.
+        tail = make_lifetable(ages, exposure, deaths, use_ma=False,
+                              open_interval_method="observed").iloc[-1]
+        assert tail.lx == tail.Lx == 0
+        assert tail.ax == tail.ex == 2.
+
+    def test_observed_open_rate_pairs_counts_and_exposures_before_grouping(self):
+        table = make_lifetable([85, 90, 90, 90], [300, 200, 1000, 0], [50, 20, np.nan, 80],
+                               open_interval_method="observed")
+        assert table.loc[90, "mx"] == pytest.approx(20 / 200)
+
+    def test_no_usable_old_age_data_uses_legacy_fallback(self):
+        args = ([0, 1, 89, 90], [100, 100, 100, 0], [50, 8, 0, 0])
+        legacy = make_lifetable(*args, use_ma=False)
+        actual = make_lifetable(*args, use_ma=False, open_interval_method="observed")
+        assert actual.loc[90, "mx"] == legacy.loc[90, "mx"]
+        assert actual.loc[90, "ex"] == legacy.loc[90, "ex"]
+        assert actual.loc[90, "ax"] == actual.loc[90, "ex"]
+
+    def test_single_unobserved_open_age_cannot_borrow_a_rate(self):
+        with pytest.raises(ValueError, match="open-age life expectancy"):
+            make_lifetable([90], [1000], [0], open_interval_method="observed")
     
     def test_Lx_monotonic(self):
         """Test that Lx is (mostly) monotonically decreasing."""
