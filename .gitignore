@@ -160,25 +160,15 @@ dmypy.json
 # Cython debug symbols
 cython_debug/
 
-# PyCharm
-#  JetBrains specific template is maintained in a separate JetBrains.gitignore that can
-#  be found at https://github.com/github/gitignore/blob/main/Global/JetBrains.gitignore
-#  and can be added to the global gitignore or merged into this file.  For a more nuclear
-#  option (not recommended) you can uncomment the following to ignore the entire idea folder.
-#.idea/
+# Local editor settings
+/.idea/
+/.vscode/
 
 # Abstra
 # Abstra is an AI-powered process automation framework.
 # Ignore directories containing user credentials, local state, and settings.
 # Learn more at https://abstra.io/docs
 .abstra/
-
-# Visual Studio Code
-#  Visual Studio Code specific template is maintained in a separate VisualStudioCode.gitignore 
-#  that can be found at https://github.com/github/gitignore/blob/main/Global/VisualStudioCode.gitignore
-#  and can be added to the global gitignore or merged into this file. However, if you prefer, 
-#  you could uncomment the following to ignore the enitre vscode folder
-# .vscode/
 
 # Ruff stuff:
 .ruff_cache/
@@ -192,8 +182,25 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
-.vscode/settings.json
 
+# Local tool configuration
+/.agents/
+/.aws/
+/.codex/
+
+# Teaching, presentation and administrative materials
+/course/
 /slides/
 /subcontracting/
+
+# Local research copies (the analysis uses data/Cartografía_extracted/)
+/Cartografía_extracted/
+/DANE/
+/ESPE Cambios demográfico/
+/ESPE Cambios demográfico (Selective Sync Conflict)/
+
+# Generated projection tables and figures
+/figures/
 /results/
+/results_*/
+/*_results/
